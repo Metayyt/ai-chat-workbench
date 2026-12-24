@@ -127,9 +127,22 @@ class MiniNode {
   }
   click() {
     if (this.disabled) return
-    const evt = {type: 'click', isTrusted: true, button: 0, preventDefault() {}, stopPropagation() {}, composedPath: () => [this]}
-    if (this.onclick) this.onclick(evt)
-    for (const fn of (this.listeners.get('click') || [])) fn(evt)
+    let stopped = false
+    const evt = {
+      type: 'click',
+      isTrusted: true,
+      button: 0,
+      target: this,
+      preventDefault() {},
+      stopPropagation() { stopped = true },
+      composedPath: () => [this]
+    }
+    let cur = this
+    while (cur && !stopped) {
+      if (cur.onclick) cur.onclick(evt)
+      for (const fn of (cur.listeners?.get('click') || [])) fn(evt)
+      cur = cur.parentElement
+    }
   }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, [])
@@ -569,7 +582,14 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     runGeminiInVm(win, doc, locationObj, tabChrome)
     assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
 
-    // Verify Gemini left-sidebar branch folding + official conversation rename + Notebook discovery!
+    // Pre-seed a polluted "Conversation with Gemini" Notebook entry to verify worker self-heals it back to "TaoQuant"!
+    stores.local.notebooks = [{
+      url: 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294',
+      title: 'Conversation with Gemini',
+      updatedAt: 1
+    }]
+
+    // Verify Gemini left-sidebar branch folding + official conversation rename + Notebook discovery & self-healing!
     const mainPage = createMiniDocument('https://gemini.google.com/app/parent')
     const nbNav = mainPage.doc.createElement('project-sidenav-list')
     const nbTaoQuant = mainPage.doc.createElement('a')
@@ -659,7 +679,8 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(rowNewBranch.item.style.display, 'none', 'Tracked side-branch row is neatly folded')
     assert.notEqual(nbTaoQuant.style.display, 'none', 'Notebooks section links are NEVER folded or hidden')
     assert.equal(stores.local.notebooks?.length, 2, 'TaoQuant and Taonex Notebooks automatically synced to Side Panel')
-    assert.equal(stores.local.notebooks[0].title, 'TaoQuant')
+    const taoQuantEntry = stores.local.notebooks.find(n => n.url.includes('4e8a1c37'))
+    assert.equal(taoQuantEntry.title, 'TaoQuant', 'Polluted Conversation with Gemini self-healed back to TaoQuant!')
 
     const foldBar = mainPage.doc.getElementById('acw-sidebar-fold-bar')
     assert.ok(foldBar)
@@ -670,13 +691,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(rowNewBranch.item.style.display, '', 'Clicking fold pill expands side branches')
 
     // =========================================================================
-    // 3. Real-World Regression for 146c22e3.jpeg:
-    // Native branching from a Notebook chat (/app/2e86e4bb386faa8e inside TaoQuant)
-    // in Side Panel 'embed' mode when:
-    //   - sender.tab is the docked host tab (NOT panel.html!)
-    //   - iframe redirected to /u/0/app/2e86e4bb386faa8e
-    //   - turn hash differs in narrow 420px iframe (collapsed thinking / code toolbar)
-    //   - ⋮ button & branch item use Google Symbols text ligature (<mat-icon>more_vert</mat-icon>, <mat-icon>call_split</mat-icon>)
+    // 3. Exact Live Regression for a1df2fb4.jpeg & 28345bb2.jpeg:
+    // Native branching on en-GB Gemini 4 Carbon inside TaoQuant Notebook (/app/2e86e4bb386faa8e):
+    //   - Bottom action bar `⋯` button uses aria-label="More actions" + <svg> (NO <mat-icon>, NO "More options")
+    //   - Menu item in .cdk-overlay-container is a nested <gem-menu-item role="menuitem"><button class="mat-mdc-menu-item" role="menuitem">Branch in new chat</button></gem-menu-item> (previously matched 2 elements & returned null!)
+    //   - document.title transiently reads "Conversation with Gemini"
     // =========================================================================
     await new Promise(r => workerListener({type: 'setSettings', settings: {openMode: 'embed'}}, {url: 'chrome-extension://acwe2e/panel.html'}, r))
     const nbUrl = 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294'
@@ -687,11 +706,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       parentTitle: '请通过 @Taonex Pilot 帮我新建一个专属协作组',
       notebookUrl: nbUrl,
       notebookTitle: 'TaoQuant',
-      quote: '1. Worker-C (@qrt-c | 任务 C Phase 1): 核心代码通过',
+      quote: '等 @qrt-c 补丁一交卷，是否批准由 @qrt-oc 把任务 C Phase 1 一起合并上线',
       role: 'answer',
-      anchor: 'different-wide-viewport-sha256', // Simulates hash difference in 420px iframe!
+      anchor: 'different-wide-viewport-sha256',
       turnIndex: 0,
-      question: '这几个worker给我讲一下，我忘了你要干啥了',
+      question: '这几个是要干啥。你跟我梳理一下好么',
       useNotebook: false,
       launch: true
     })
@@ -699,48 +718,67 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(carbonCap.value.embedUrl, 'https://gemini.google.com/app/2e86e4bb386faa8e')
 
     const carbonEmbed = createMiniDocument('https://gemini.google.com/u/0/app/2e86e4bb386faa8e', ['chrome-extension://acwe2e'])
+    carbonEmbed.doc.title = 'Conversation with Gemini'
     const cMain = carbonEmbed.doc.createElement('main')
     const cConv = carbonEmbed.doc.createElement('div'); cConv.setAttribute('class', 'conversation-container')
     const cTurn = carbonEmbed.doc.createElement('model-response')
     const cMc = carbonEmbed.doc.createElement('message-content')
     const cP = carbonEmbed.doc.createElement('p')
-    cP.textContent = '额外折叠思考块... 1. Worker-C (@qrt-c | 任务 C Phase 1): 核心代码通过，抓出 2 个部署脚本缺陷'
+    cP.textContent = '1. 等 @qrt-c 补丁一交卷，是否批准由 @qrt-oc 把任务 C Phase 1 一起合并上线并切 research:8000 做实机终验？'
     cMc.append(cP)
     cTurn.append(cMc)
 
-    // Sibling <message-actions> with Google Symbols text ligature <mat-icon>more_vert</mat-icon>
-    const cActions = carbonEmbed.doc.createElement('message-actions')
+    // en-GB action bar: 👍 👎 ↻ 📋 ⋯ where `⋯` is <button aria-label="More actions"><svg/></button>
+    const cActions = carbonEmbed.doc.createElement('div')
+    cActions.setAttribute('class', 'actions-container-v2')
+    const thumbUp = carbonEmbed.doc.createElement('button'); thumbUp.setAttribute('aria-label', 'Good response')
+    const copyBtn = carbonEmbed.doc.createElement('button'); copyBtn.setAttribute('aria-label', 'Copy')
     const cMoreBtn = carbonEmbed.doc.createElement('button')
-    const cMoreIcon = carbonEmbed.doc.createElement('mat-icon'); cMoreIcon.textContent = 'more_vert'
-    cMoreBtn.append(cMoreIcon)
+    cMoreBtn.setAttribute('aria-label', 'More actions')
+    cMoreBtn.setAttribute('aria-haspopup', 'menu')
+    const cMoreSvg = carbonEmbed.doc.createElement('svg')
+    cMoreBtn.append(cMoreSvg)
+
     cMoreBtn.onclick = () => {
-      const menu = carbonEmbed.doc.createElement('div'); menu.setAttribute('role', 'menu')
-      const forkBtn = carbonEmbed.doc.createElement('button'); forkBtn.setAttribute('role', 'menuitem')
-      const forkIcon = carbonEmbed.doc.createElement('mat-icon'); forkIcon.textContent = 'call_split'
-      const forkSpan = carbonEmbed.doc.createElement('span'); forkSpan.textContent = 'Branch'
-      forkBtn.append(forkIcon, forkSpan)
-      forkBtn.onclick = () => {
-        menu.remove()
+      const overlay = carbonEmbed.doc.createElement('div')
+      overlay.setAttribute('class', 'cdk-overlay-container')
+      const menu = carbonEmbed.doc.createElement('div')
+      menu.setAttribute('role', 'menu')
+      menu.setAttribute('class', 'mat-mdc-menu-panel')
+
+      // Nested <gem-menu-item role="menuitem"><button class="mat-mdc-menu-item" role="menuitem">Branch in new chat</button></gem-menu-item>
+      const gemItem = carbonEmbed.doc.createElement('gem-menu-item')
+      gemItem.setAttribute('role', 'menuitem')
+      const innerBtn = carbonEmbed.doc.createElement('button')
+      innerBtn.setAttribute('class', 'mat-mdc-menu-item')
+      innerBtn.setAttribute('role', 'menuitem')
+      const forkSpan = carbonEmbed.doc.createElement('span')
+      forkSpan.textContent = 'Branch in new chat'
+      innerBtn.append(forkSpan)
+      gemItem.append(innerBtn)
+      gemItem.onclick = () => {
+        overlay.remove()
         carbonEmbed.locationObj.setPath('/u/0/app/branched-worker-explain')
       }
-      menu.append(forkBtn)
-      carbonEmbed.doc.body.append(menu)
+      menu.append(gemItem)
+      overlay.append(menu)
+      carbonEmbed.doc.body.append(overlay)
     }
-    cActions.append(cMoreBtn)
+    cActions.append(thumbUp, copyBtn, cMoreBtn)
     cConv.append(cTurn, cActions)
     cMain.append(cConv)
 
     const cRich = carbonEmbed.doc.createElement('rich-textarea')
     const cEd = carbonEmbed.doc.createElement('div'); cEd.setAttribute('class', 'ql-editor'); cEd.setAttribute('contenteditable', 'true')
     cRich.append(cEd)
-    const cSend = carbonEmbed.doc.createElement('button'); cSend.setAttribute('aria-label', '发送')
+    const cSend = carbonEmbed.doc.createElement('button'); cSend.setAttribute('aria-label', 'Send message')
     cSend.onclick = () => {
-      assert.match(cEd.innerText, /这几个worker给我讲一下/)
+      assert.match(cEd.innerText, /这几个是要干啥/)
       cEd.replaceChildren()
       const replyTurn = carbonEmbed.doc.createElement('model-response')
       const replyMc = carbonEmbed.doc.createElement('message-content')
       const rp = carbonEmbed.doc.createElement('p')
-      rp.textContent = 'Worker-A 负责因子审计，Worker-B 负责实盘切流，Worker-C 负责统一网关与 Wiki 反代。'
+      rp.textContent = '这两段话是 Taonex 总控在向你请示放行任务 C 上线与任务 A 数据审计建单。'
       replyMc.append(rp)
       replyTurn.append(replyMc)
       cMain.append(replyTurn)
@@ -770,12 +808,12 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       await new Promise(r => setTimeout(r, 150))
     }
     const carbonNode = stores.local.nodes.find(n => n.id === carbonCap.value.id)
-    assert.equal(carbonNode.status, 'done', 'Native branch inside TaoQuant Notebook chat succeeded in Side Panel!')
-    assert.equal(carbonNode.url, 'https://gemini.google.com/u/0/app/branched-worker-explain')
-    assert.match(carbonNode.note, /Worker-C 负责统一网关/)
+    assert.equal(carbonNode.status, 'done', 'en-GB More actions + nested Branch in new chat created a true native branch in Side Panel!')
+    assert.equal(carbonNode.url, 'https://gemini.google.com/u/0/app/branched-worker-explain', 'Stayed on native branch URL instead of falling back to /notebook/!')
+    assert.match(carbonNode.note, /Taonex 总控/)
 
     // =========================================================================
-    // 4. Direct Gemini Web Notebook (/notebook/<uuid>) -> Side Panel 'embed'
+    // 4. Direct Gemini Web Notebook (/notebook/<uuid>) with transient "Conversation with Gemini" title -> Side Panel 'embed'
     // =========================================================================
     tabs.get(1).url = nbUrl
     const nbCap = await sendFromTab(1, {
@@ -794,12 +832,12 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(nbCap.value.embedUrl, nbUrl)
 
     const nbEmbed = createMiniDocument(nbUrl, ['chrome-extension://acwe2e'])
+    nbEmbed.doc.title = 'Conversation with Gemini'
     const projWin = nbEmbed.doc.createElement('project-chat-window')
-    const h1 = nbEmbed.doc.createElement('h1'); h1.textContent = 'TaoQuant'
     const settlingWrap = nbEmbed.doc.createElement('div'); settlingWrap.setAttribute('class', 'children-not-ready')
     const dummyEd = nbEmbed.doc.createElement('div'); dummyEd.setAttribute('class', 'ql-editor'); dummyEd.setAttribute('contenteditable', 'true')
     settlingWrap.append(dummyEd)
-    projWin.append(h1, settlingWrap)
+    projWin.append(settlingWrap)
     nbEmbed.doc.body.append(projWin)
 
     setTimeout(() => {
@@ -849,6 +887,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(doneNbNode.chatTitle, '[分支·TaoQuant] 夜盘与日盘截面如何对齐？')
     assert.equal(doneNbNode.url, 'https://gemini.google.com/app/nb-chat-taoquant-1')
     assert.match(doneNbNode.note, /15:00 截面统一对齐/)
+    assert.equal(
+      stores.local.notebooks.find(n => n.url === nbUrl)?.title,
+      'TaoQuant',
+      'Transient "Conversation with Gemini" title NEVER overwrote TaoQuant in local.notebooks!'
+    )
 
     // =========================================================================
     // 5. Fallback test when a view genuinely omits "Branch in new chat"
@@ -874,13 +917,13 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     const fbP = fbEmbed1.doc.createElement('p'); fbP.textContent = noForkQuote
     fbMc.append(fbP)
     const fbMore = fbEmbed1.doc.createElement('button')
-    fbMore.setAttribute('aria-label', '更多选项')
+    fbMore.setAttribute('aria-label', 'More actions')
     fbMore.onclick = () => {
       const menu = fbEmbed1.doc.createElement('div')
       menu.setAttribute('role', 'menu')
       const copyOnly = fbEmbed1.doc.createElement('button')
       copyOnly.setAttribute('role', 'menuitem')
-      copyOnly.textContent = '复制'
+      copyOnly.textContent = 'Copy'
       menu.append(copyOnly)
       fbEmbed1.doc.body.append(menu)
     }

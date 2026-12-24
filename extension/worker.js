@@ -8,7 +8,6 @@ const panel = chrome.runtime.getURL('panel.html')
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick: true})
 const ready = local.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'})
 
-// Allow only our own extension Side Panel page to embed official Gemini & Gemini Notebook pages.
 if (chrome.declarativeNetRequest?.updateSessionRules) {
   chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [1],
@@ -76,36 +75,58 @@ chrome.tabs.onRemoved.addListener(async id => {
   await session.remove(removeKeys)
 })
 
-async function getSettingsAndStats() {
-  await migrated
-  const {settings, stats, notebooks = []} = await local.get(['settings', 'stats', 'notebooks'])
-  return {
-    settings: normalizeSettings(settings),
-    stats: stats && typeof stats === 'object' ? stats : {approvedCount: 0, lastLabel: '', lastAt: 0},
-    notebooks: Array.isArray(notebooks) ? notebooks : []
-  }
+function isFallbackNbTitle(t) {
+  return !t || /^Notebook\s+[0-9a-f_-]{3,12}$/i.test(t) || /^Conversation\s+with\s+Gemini$/i.test(t)
 }
 
 function mergeNotebooks(existing = [], incoming = []) {
+  // Process existing first to keep known good titles, then upgrade from incoming without losing real names
   const byId = new Map()
-  for (const item of [...incoming, ...existing]) {
+  for (const item of existing) {
     const r = route(item?.url || '')
     if (!r?.notebookUrl || !r?.notebookId) continue
-    const cleanTitle = cleanParentTitle(item?.title || '') || `Notebook ${r.notebookId.slice(0, 8)}`
+    const cleanTitle = cleanParentTitle(item?.title || '') || `Notebook ${r.notebookId.slice(0, 6)}`
+    byId.set(r.notebookId, {
+      id: r.notebookId,
+      title: cleanTitle,
+      url: r.notebookUrl,
+      notebookLmUrl: r.notebookLmUrl,
+      updatedAt: item?.updatedAt || Date.now()
+    })
+  }
+  for (const item of incoming) {
+    const r = route(item?.url || '')
+    if (!r?.notebookUrl || !r?.notebookId) continue
+    const cleanTitle = cleanParentTitle(item?.title || '')
     const prev = byId.get(r.notebookId)
     if (!prev) {
       byId.set(r.notebookId, {
         id: r.notebookId,
-        title: cleanTitle,
+        title: cleanTitle || `Notebook ${r.notebookId.slice(0, 6)}`,
         url: r.notebookUrl,
         notebookLmUrl: r.notebookLmUrl,
-        updatedAt: item?.updatedAt || Date.now()
+        updatedAt: Date.now()
       })
-    } else if (/^Notebook\s+[0-9a-f]{6,8}$/i.test(prev.title) && !/^Notebook\s+[0-9a-f]{6,8}$/i.test(cleanTitle)) {
+    } else if (cleanTitle && !isFallbackNbTitle(cleanTitle)) {
+      // Only overwrite an existing title when incoming cleanTitle is a real non-fallback name
       prev.title = cleanTitle
+      prev.url = r.notebookUrl
+      prev.updatedAt = Date.now()
     }
   }
   return [...byId.values()].slice(0, 40)
+}
+
+async function getSettingsAndStats() {
+  await migrated
+  const {settings, stats, notebooks = []} = await local.get(['settings', 'stats', 'notebooks'])
+  // Self-heal any previously cached "Conversation with Gemini" Notebook title
+  const cleanedNb = mergeNotebooks(Array.isArray(notebooks) ? notebooks : [], [])
+  return {
+    settings: normalizeSettings(settings),
+    stats: stats && typeof stats === 'object' ? stats : {approvedCount: 0, lastLabel: '', lastAt: 0},
+    notebooks: cleanedNb
+  }
 }
 
 async function focusExistingTab(windowId, canonicalUrl) {
@@ -292,7 +313,6 @@ async function handle(m, sender) {
     : (pageUrl(sender) || m?.href || '')
   const src = route(liveUrl)
   const tab = sender.tab
-  // Side Panel iframes can report sender.tab as undefined, id: -1, or the docked host tab depending on Chromium build.
   const isEmbedGemini = src?.site === 'Gemini' && (
     Boolean(m?.inPanelEmbed) ||
     (isSubFrame && (!tab || tab.id < 0 || tab.url === panel))
@@ -351,12 +371,14 @@ async function handle(m, sender) {
       const captureSource = isEmbedGemini ? liveUrl : (pageUrl(sender) || liveUrl)
       let mergedNb = notebooks
       if (m.notebookUrl && route(m.notebookUrl)?.notebookUrl) {
-        mergedNb = mergeNotebooks(notebooks, [{url: m.notebookUrl, title: m.notebookTitle || m.parentTitle || ''}])
+        mergedNb = mergeNotebooks(notebooks, [{url: m.notebookUrl, title: m.notebookTitle || ''}])
         if (JSON.stringify(mergedNb) !== JSON.stringify(notebooks)) {
           await local.set({notebooks: mergedNb})
         }
       }
-      const n = branch(nodes, {...m, source: captureSource, branchPrefix: cfg.branchPrefix})
+      const matchedStoredNb = m.notebookUrl ? mergedNb.find(nb => nb.id === route(m.notebookUrl)?.notebookId) : null
+      const resolvedNbTitle = cleanParentTitle(m.notebookTitle || '') || matchedStoredNb?.title || ''
+      const n = branch(nodes, {...m, notebookTitle: resolvedNbTitle, source: captureSource, branchPrefix: cfg.branchPrefix})
       const nextNodes = [n, ...nodes]
       await local.set({nodes: nextNodes})
       const owner = tab?.id && tab.id >= 0

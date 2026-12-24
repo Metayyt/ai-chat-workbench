@@ -1,6 +1,6 @@
 import {
   route, flatten, merge, compose, markdown, packet,
-  normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle
+  normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle, cleanParentTitle
 } from './core.js'
 
 const $ = id => document.getElementById(id)
@@ -21,7 +21,7 @@ function toast(text) {
   $('toast').textContent = text
   $('toast').hidden = false
   clearTimeout(timer)
-  timer = setTimeout(() => { $('toast').hidden = true }, 3500)
+  timer = setTimeout(() => { $('toast').hidden = true }, 2800)
 }
 
 async function send(type, props = {}) {
@@ -62,61 +62,102 @@ function element(tag, text) {
 }
 
 function nodeBadgeText(n) {
-  if (n.status === 'answering') return '回答中…'
-  if (n.status === 'done' || n.note?.trim()) return '已回答 ✓'
-  if (n.url) return route(n.url)?.notebookId ? 'Notebook' : (route(n.url)?.site || '已关联')
+  if (n.status === 'answering') return '生成中'
+  if (n.status === 'done' || n.note?.trim()) return '完成'
+  if (n.url) return '已关联'
   return '草稿'
+}
+
+function conciseEmbedLabel(n, url) {
+  if (n) {
+    const topic = (n.question || n.title || '').replace(/\s+/g, ' ').trim()
+    if (topic) return topic.slice(0, 36)
+  }
+  const parsed = route(url || '')
+  if (parsed?.notebookId) {
+    const nb = notebooks.find(x => x.id === parsed.notebookId)
+    const name = cleanParentTitle(nb?.title || '')
+    return name || 'Notebook'
+  }
+  return url ? '侧边对话' : '未开启会话'
 }
 
 function updateChatNamePreview(n) {
   if (!n) return
   const preview = formatBranchChatTitle(n, settings.branchPrefix)
   $('chatNamePreview').hidden = !settings.autoRenameBranch
-  $('chatNamePreview').textContent = '会话名标识：' + preview
+  $('chatNamePreview').textContent = '重命名为 ' + preview
 }
 
 function renderNotebooksUI() {
-  const strip = $('notebookPills')
+  const selectEl = $('quickSwitch')
   const grid = $('emptyNbList')
-  strip.replaceChildren()
+  selectEl.replaceChildren()
   grid.replaceChildren()
-  const activeNbId = route(currentEmbedUrl)?.notebookId || ''
-
-  for (const nb of notebooks) {
-    const label = '📓 ' + (nb.title || 'Notebook')
-    const chip = element('button', label)
-    chip.className = 'nbChip' + (nb.id === activeNbId ? ' active' : '')
-    chip.title = '在侧边页面打开 Notebook：' + nb.title
-    chip.onclick = () => openDirectNotebook(nb.url, nb.title)
-    strip.append(chip)
-
-    const cardBtn = element('button', label)
-    cardBtn.className = 'nbChip'
-    cardBtn.onclick = () => openDirectNotebook(nb.url, nb.title)
-    grid.append(cardBtn)
-  }
-
-  if (!notebooks.length) {
-    const hint = element('span', '点右侧「↻ 同步」自动读取左侧 Gemini 的 Notebook')
-    hint.style.fontSize = '11.5px'
-    hint.style.color = '#6b7e75'
-    strip.append(hint)
-  }
 
   const parsed = route(currentEmbedUrl)
+  const activeNbId = parsed?.notebookId || ''
+
+  // Build compact quick-switcher options
+  const optCurrent = element('option', currentEmbedUrl ? (activeNbId ? '当前 Notebook' : '⑂ 当前分支') : '选择会话…')
+  optCurrent.value = '__current__'
+  selectEl.append(optCurrent)
+
+  const validNbs = notebooks.filter(nb => nb?.id && nb?.url)
+  for (const nb of validNbs) {
+    const displayTitle = cleanParentTitle(nb.title) || `Notebook ${nb.id.slice(0, 6)}`
+    const opt = element('option', '📓 ' + displayTitle)
+    opt.value = 'nb:' + nb.url
+    if (nb.id === activeNbId) opt.selected = true
+    selectEl.append(opt)
+
+    const chip = element('button', '📓 ' + displayTitle)
+    chip.className = 'nbChip'
+    chip.onclick = () => openDirectNotebook(nb.url, displayTitle)
+    grid.append(chip)
+  }
+
+  const optBlank = element('option', '＋ 新建空白对话')
+  optBlank.value = '__blank__'
+  const optSync = element('option', '↻ 同步 Notebook 列表')
+  optSync.value = '__sync__'
+  selectEl.append(optBlank, optSync)
+
+  if (!activeNbId) selectEl.value = '__current__'
+
   if (parsed?.notebookId) {
     $('toggleNbSurface').hidden = false
-    const isLm = parsed.kind === 'notebooklm'
-    $('toggleNbSurface').textContent = isLm ? '⇄ Gemini 对话' : '⇄ 资料引用视图'
+    $('toggleNbSurface').textContent = parsed.kind === 'notebooklm' ? 'Gemini 视图' : '资料视图'
   } else {
     $('toggleNbSurface').hidden = true
+  }
+}
+
+$('quickSwitch').onchange = async () => {
+  const val = $('quickSwitch').value
+  if (val === '__current__') return
+  if (val === '__blank__') {
+    await openDirectNotebook('https://gemini.google.com/app', '新空白对话')
+    return
+  }
+  if (val === '__sync__') {
+    $('quickSwitch').value = '__current__'
+    const res = await discoverNotebooksFromTabs(true)
+    const count = res?.notebooks?.length || 0
+    toast(count ? `已同步 ${count} 个 Notebook` : '未检测到已打开的 Gemini 页面')
+    return
+  }
+  if (val.startsWith('nb:')) {
+    const url = val.slice(3)
+    const nb = notebooks.find(x => x.url === url)
+    await openDirectNotebook(url, cleanParentTitle(nb?.title || ''))
   }
 }
 
 async function openDirectNotebook(url, title = '') {
   const ev = await send('openDirectEmbed', {url, title})
   if (typeof ev?.seq === 'number') lastEmbedSeq = ev.seq
-  showEmbed(ev.url, '', true, title ? '📓 ' + title + ' · 侧边对话' : '', true)
+  showEmbed(ev.url, '', true, title || '', true)
 }
 
 async function discoverNotebooksFromTabs(expand = false) {
@@ -131,14 +172,16 @@ async function discoverNotebooksFromTabs(expand = false) {
 function renderSettingsUI() {
   const modeNames = {embed: '侧边页面', tab: 'Chrome 分页', popup: '独立侧窗'}
   $('modeBadge').textContent = modeNames[settings.openMode] || '侧边页面'
-  const permNames = {
-    always: '⚡ 全权限自动放行',
-    once: '⚡ 单次自动放行',
-    off: '手动确认权限'
+  const count = Number(stats.approvedCount) || 0
+  if (settings.permissionPolicy === 'off') {
+    $('permBadge').textContent = '手动权限'
+    $('permBadge').className = 'permPill off'
+  } else {
+    $('permBadge').textContent = count > 0 ? `⚡ 自动 · ${count}` : '⚡ 自动'
+    $('permBadge').className = 'permPill ok'
   }
-  $('permBadge').textContent = permNames[settings.permissionPolicy] || permNames.always
-  $('permBadge').className = 'pill ' + (settings.permissionPolicy === 'off' ? 'off' : 'ok')
-  $('approveStat').textContent = '已放行 ' + (Number(stats.approvedCount) || 0) + ' 次'
+  $('approveStat').textContent = '已放行 ' + count + ' 次'
+  $('statLine').textContent = `累计自动放行 ${count} 次权限确认弹窗`
 
   $('openMode').value = settings.openMode
   $('backgroundTab').checked = Boolean(settings.backgroundTab)
@@ -149,10 +192,8 @@ function renderSettingsUI() {
   $('foldSidebarBranches').checked = Boolean(settings.foldSidebarBranches)
   $('permissionPolicy').value = settings.permissionPolicy
 
-  const targetLabel = settings.openMode === 'embed' ? '右侧边栏' : settings.openMode === 'popup' ? '侧窗' : 'Chrome 分页'
-  $('native').textContent = settings.autoSubmit
-    ? `在${targetLabel}创建分支并自动回答`
-    : `在${targetLabel}创建 Gemini 原生分支`
+  const targetLabel = settings.openMode === 'embed' ? '侧栏' : settings.openMode === 'popup' ? '侧窗' : '新分页'
+  $('native').textContent = `在${targetLabel}创建分支并回答`
   if (current()) {
     updateChatNamePreview(current())
     status(current())
@@ -165,9 +206,6 @@ function navigateEmbedFrame(url, forceReload = false) {
   clearTimeout(navBounceTimer)
   const attrSrc = frame.getAttribute('src') || ''
   if (!forceReload && (frame.src === url || attrSrc === url)) return
-  // If iframe previously started at `url` and then navigated internally via SPA pushState
-  // (e.g. to a child branch or Notebook), outer `frame.src` still equals `url`!
-  // Bouncing through about:blank forces Chromium to navigate cleanly to `url`.
   if (forceReload && (frame.src === url || attrSrc === url)) {
     frame.src = 'about:blank'
     navBounceTimer = setTimeout(() => { frame.src = url }, 20)
@@ -181,12 +219,7 @@ function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceRe
   currentEmbedUrl = url
   activeEmbedNodeId = nodeId || ''
   const n = activeEmbedNodeId ? nodes.find(x => x.id === activeEmbedNodeId) : null
-  const parsed = route(url)
-  const matchedNb = parsed?.notebookId ? notebooks.find(x => x.id === parsed.notebookId) : null
-  const label = customTitle ||
-    (n ? formatBranchChatTitle(n, settings.branchPrefix) : '') ||
-    (matchedNb ? `📓 ${matchedNb.title} · 侧边对话` : 'Gemini 侧边对话')
-  $('embedTitle').textContent = label
+  $('embedTitle').textContent = customTitle || conciseEmbedLabel(n, url)
   $('embedEmpty').hidden = true
   $('embedFrame').hidden = false
   $('liveDot').hidden = false
@@ -202,10 +235,9 @@ function hideEmbed() {
   $('embedFrame').src = 'about:blank'
   $('embedFrame').hidden = true
   $('embedEmpty').hidden = false
-  $('embedTitle').textContent = '当前尚无活动侧边对话'
+  $('embedTitle').textContent = '未开启会话'
   $('liveDot').hidden = true
   renderNotebooksUI()
-  if (activeTab === 'chat') switchTab('tree')
   send('closeEmbed').catch(() => {})
 }
 
@@ -232,13 +264,13 @@ function list() {
     const b = element('button', '')
     b.style.paddingLeft = (10 + Math.min(depth, 6) * 14) + 'px'
     b.setAttribute('aria-current', n.id === selected)
-    const icon = n.notebookUrl ? '📓' : (depth ? '└' : '⑂')
+    const icon = depth ? '└' : '⑂'
     b.append(element('i', icon), element('span', n.title), element('small', nodeBadgeText(n)))
     b.onclick = () => select(n.id)
     box.append(b)
   }
   if (q && !box.children.length) box.append(element('p', '没有匹配的分支'))
-  const projNames = [...new Set([...nodes.map(n => n.project), ...notebooks.map(nb => nb.title)].filter(Boolean))]
+  const projNames = [...new Set([...nodes.map(n => n.project), ...notebooks.map(nb => cleanParentTitle(nb.title))].filter(Boolean))]
   $('projects').replaceChildren(...projNames.map(s => element('option', s)))
 }
 
@@ -249,14 +281,15 @@ function status(n) {
   $('native').hidden = Boolean(from?.isWorkspace) || !n.anchor || n.role !== 'answer'
   $('notebookLaunch').hidden = !hasNb
   if (hasNb) {
-    const nbName = n.notebookTitle || notebooks.find(x => x.url === (n.notebookUrl || from?.notebookUrl))?.title || 'Notebook'
-    $('notebookLaunch').textContent = `📓 在 ${nbName.slice(0, 14)} 新对话中回答`
+    const nbName = cleanParentTitle(n.notebookTitle || notebooks.find(x => x.url === (n.notebookUrl || from?.notebookUrl))?.title || '') || 'Notebook'
+    $('notebookLaunch').textContent = `${nbName.slice(0, 10)} 新对话`
   }
   $('resumeBar').hidden = !n.url
-  const targetLabel = settings.openMode === 'embed' ? '在侧边页面打开分支' : '恢复 ' + (route(n.url)?.site || '') + ' 分支 ↗'
-  $('resume').textContent = targetLabel
+  $('resume').textContent = settings.openMode === 'embed' ? '在侧栏继续对话' : '打开分支 ↗'
   $('liveTabActions').hidden = !activeBranchTabs[n.id]
-  $('materialsTitle').textContent = '补充资料' + (n.context ? ' · ' + n.context.length + ' 字符' : '')
+  $('materialsTitle').textContent = '补充资料' + (n.context ? ` (${n.context.length})` : '')
+  // Auto-open disclosure only for brand-new drafts without conclusion yet
+  $('contextFold').open = !n.url && !n.note?.trim()
 }
 
 function select(id) {
@@ -271,13 +304,14 @@ function select(id) {
     if (document.activeElement !== $(f)) $(f).value = n[f] || ''
   }
   const srcRoute = route(n.source)
+  const nbLabel = cleanParentTitle(n.notebookTitle || '')
   const badgePrefix = (n.notebookUrl || srcRoute?.notebookId)
-    ? 'Notebook' + (n.notebookTitle ? ' · ' + n.notebookTitle.slice(0, 10) : '')
+    ? (nbLabel ? nbLabel.slice(0, 12) : 'Notebook')
     : (srcRoute?.site || 'Gemini')
-  $('site').textContent = badgePrefix + ' / ' + (n.role === 'answer' ? '回答' : '提问')
+  $('site').textContent = badgePrefix
   $('quote').textContent = n.quote
   $('url').value = ''
-  $('saved').textContent = n.status === 'answering' ? '侧边回答中…' : '已保存'
+  $('saved').textContent = n.status === 'answering' ? '生成中…' : '已保存'
   $('materials').open = !!n.context
   updateChatNamePreview(n)
   status(n)
@@ -313,22 +347,23 @@ function renderLibrary() {
   for (const item of library) {
     const card = element('article', '')
     const prompt = item.kind === 'prompt'
-    const add = element('button', prompt ? '加入追问' : '加入补充资料')
+    const add = element('button', prompt ? '填入追问' : '填入补充资料')
     const del = element('button', '删除')
     add.onclick = async () => {
-      if (!current()) return toast('请先创建一个分支')
+      if (!current()) return toast('请先选择一个分支')
       const name = prompt ? 'question' : 'context'
       const field = $(name)
       const value = [field.value, item.text].filter(Boolean).join('\n\n')
-      if (value.length > field.maxLength) return toast('已超出长度限制')
+      if (value.length > field.maxLength) return toast('超出长度限制')
       field.value = value
       await save(name)
       switchTab('tree')
+      $('contextFold').open = true
       if (!prompt) $('materials').open = true
       field.focus()
     }
     del.onclick = () => {
-      if (confirm('从资料库删除此条目？')) send('remove', {id: item.id}).catch(e => toast(e.message))
+      if (confirm('删除此条目？')) send('remove', {id: item.id}).catch(e => toast(e.message))
     }
     card.append(element('b', prompt ? '提示词' : '资料'), element('p', item.text), add, del)
     $('library').append(card)
@@ -344,24 +379,23 @@ on('treeTab', () => switchTab('tree'))
 on('chatTab', () => switchTab('chat'))
 on('libTab', () => switchTab('lib'))
 on('setTab', () => switchTab('set'))
-on('backTree', () => switchTab('tree'))
 on('goSideChat', async () => {
   switchTab('chat')
   const res = await discoverNotebooksFromTabs(true).catch(() => null)
   if (!currentEmbedUrl && res?.activeNotebook?.url) {
-    await openDirectNotebook(res.activeNotebook.url, res.activeNotebook.title)
+    await openDirectNotebook(res.activeNotebook.url, cleanParentTitle(res.activeNotebook.title))
   }
 })
 
-on('openBlankEmbed', () => openDirectNotebook('https://gemini.google.com/app', '新空白会话'))
+on('openBlankEmbed', () => openDirectNotebook('https://gemini.google.com/app', '空白对话'))
 on('refreshNotebooks', async () => {
   const res = await discoverNotebooksFromTabs(true)
   const count = res?.notebooks?.length || 0
-  toast(count ? `已同步 ${count} 个 Notebook` : '未检测到已打开的 Gemini 标签页或 Notebook')
+  toast(count ? `已同步 ${count} 个 Notebook` : '未检测到已打开的 Gemini 页面')
 })
 on('openDirectNb', async () => {
   const raw = $('directNbUrl').value.trim()
-  if (!raw) return toast('请粘贴 Gemini 或 Notebook 链接')
+  if (!raw) return toast('请粘贴有效的链接')
   await openDirectNotebook(raw)
   $('directNbUrl').value = ''
 })
@@ -370,18 +404,13 @@ on('toggleNbSurface', async () => {
   if (!parsed?.notebookId) return
   const nextUrl = parsed.kind === 'notebooklm' ? parsed.notebookUrl : parsed.notebookLmUrl
   const matchedNb = notebooks.find(x => x.id === parsed.notebookId)
-  await openDirectNotebook(nextUrl, matchedNb?.title || '')
+  await openDirectNotebook(nextUrl, cleanParentTitle(matchedNb?.title || ''))
 })
 
-$('modeBadge').onclick = async () => {
-  const nextMode = settings.openMode === 'embed' ? 'tab' : 'embed'
-  await updateSetting({openMode: nextMode})
-  toast(nextMode === 'embed' ? '已切换为：直接在右侧边栏页面回答' : '已切换为：在 Chrome 新标签页回答')
-}
 $('permBadge').onclick = async () => {
   const nextPolicy = settings.permissionPolicy === 'off' ? 'always' : 'off'
   await updateSetting({permissionPolicy: nextPolicy})
-  toast(nextPolicy === 'always' ? '已开启默认全权限自动放行' : '已切换为手动确认权限')
+  toast(nextPolicy === 'always' ? '已开启权限自动放行' : '已切换为手动确认权限')
 }
 
 $('openMode').onchange = () => updateSetting({openMode: $('openMode').value})
@@ -424,30 +453,30 @@ for (const [btnId, mode] of [['native', 'native'], ['notebookLaunch', 'notebook'
 on('pullClose', async () => {
   const got = await send('pullAndClose')
   await refreshTrackedTabs()
-  toast(got ? '已提取最新回答到结论并关闭分支分页' : '已关闭分支分页')
+  toast(got ? '已提取结论并关闭分页' : '已关闭分页')
 })
 on('justClose', async () => {
   await send('closeBranchTab')
   await refreshTrackedTabs()
-  toast('已关闭分支分页')
+  toast('已关闭分页')
 })
 
 on('handoff', async () => {
   await navigator.clipboard.writeText(compose(current()))
   await send('open', {mode: 'handoff'})
-  toast('已复制追问并在新分页打开 ChatGPT')
+  toast('已复制追问并打开 ChatGPT')
 })
 on('link', () => send('link', {url: $('url').value.trim()}))
-on('star', async () => { await send('add', {text: current().quote, kind: 'clip'}); toast('已加入资料库') })
-on('copy', async () => { await navigator.clipboard.writeText(compose(current())); toast('追问已复制') })
+on('star', async () => { await send('add', {text: current().quote, kind: 'clip'}); toast('已收藏到资料库') })
+on('copy', async () => { await navigator.clipboard.writeText(compose(current())); toast('已复制追问') })
 on('merge', async () => {
-  if (!current().note.trim()) return toast('请先填写或等待分支结论')
+  if (!current().note.trim()) return toast('暂无结论可复制')
   await navigator.clipboard.writeText(merge(current()))
   await send('open', {mode: 'parent'})
-  toast('结论已复制并切回原会话')
+  toast('已复制结论并切回原对话')
 })
 on('delete', async () => {
-  if (confirm('删除本地记录和草稿？官方会话会保留。')) await send('delete')
+  if (confirm('删除此本地分支记录？（云端官方对话不会删除）')) await send('delete')
 })
 on('export', () => download('workbench.md', markdown(nodes)))
 on('packet', () => download('context.json', JSON.stringify(packet(current()), null, 2)))
@@ -460,9 +489,9 @@ $('file').onchange = async () => {
   const file = $('file').files[0]
   $('file').value = ''
   if (!file) return
-  if (!/\.(txt|md)$/i.test(file.name) || file.size > 96000) return toast('请选择小于 96 KB 的 TXT 或 Markdown 文件')
+  if (!/\.(txt|md)$/i.test(file.name) || file.size > 96000) return toast('请选择小于 96 KB 的 TXT 或 MD 文件')
   const text = await file.text()
-  if (text.length > 24000) return toast('请截取不超过 24000 字符的资料')
+  if (text.length > 24000) return toast('内容请控制在 24000 字符以内')
   $('clip').value = text
 }
 $('search').oninput = list
@@ -485,7 +514,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       } else {
         currentEmbedUrl = ev.url
         const n = nodes.find(x => x.id === ev.nodeId) || current()
-        if (n) $('embedTitle').textContent = formatBranchChatTitle(n, settings.branchPrefix)
+        $('embedTitle').textContent = conciseEmbedLabel(n, ev.url)
         renderNotebooksUI()
         if (activeTab !== 'chat') switchTab('chat')
       }
@@ -508,14 +537,14 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       if (!current()) select(nodes[0]?.id)
       else {
         if (document.activeElement !== $('note')) $('note').value = current().note || ''
-        $('saved').textContent = current().status === 'answering' ? '侧边回答中…' : '已保存'
+        $('saved').textContent = current().status === 'answering' ? '生成中…' : '已保存'
         updateChatNamePreview(current())
         list()
         status(current())
       }
       if (activeEmbedNodeId) {
         const en = nodes.find(x => x.id === activeEmbedNodeId)
-        if (en) $('embedTitle').textContent = formatBranchChatTitle(en, settings.branchPrefix)
+        if (en) $('embedTitle').textContent = conciseEmbedLabel(en, currentEmbedUrl)
       }
     }
     if (changes.library) {

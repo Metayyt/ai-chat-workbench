@@ -14,8 +14,10 @@
   )
 
   const isNotebookLmHost = /^(notebook|notebooklm)\.google\.com$/i.test(location.hostname || '')
-  const ANSWER_SEL = 'model-response, response-container, [data-test-id="model-response"], chat-panel [data-role="assistant"], chat-panel .to-user-container, chat-panel .assistant-message, chat-panel .chat-message-assistant'
-  const QUESTION_SEL = 'user-query, [data-test-id="user-query"], chat-panel [data-role="user"], chat-panel .from-user-container, chat-panel .user-message, chat-panel .chat-message-user'
+  const GENERIC_TITLE_RE = /^(Google\s+Gemini|Gemini|Conversation\s+with\s+Gemini|Chat\s+with\s+Gemini|Gemini\s+Notebook|NotebookLM|New\s+chat|Untitled|新对话|新對話|与\s*Gemini\s*的对话)$/i
+  const ANSWER_SEL = 'model-response, section[data-test-id="model-response"], response-container, [data-test-id="model-response"], chat-panel [data-role="assistant"], chat-panel .to-user-container, chat-panel .assistant-message, chat-panel .chat-message-assistant'
+  const QUESTION_SEL = 'user-query, section[data-test-id="user-query"], [data-test-id="user-query"], chat-panel [data-role="user"], chat-panel .from-user-container, chat-panel .user-message, chat-panel .chat-message-user'
+  const ACTION_BAR_SEL = 'message-actions, .message-actions, .actions-container-v2, .buttons-container-v2, [data-testid="chat-response-action-bar"]'
   const NOTEBOOK_PASSAGE_ZONE = 'project-chat-window, chat-panel, source-panel, .source-guide, .source-content'
   const EXCLUDE_APPROVAL_ZONE = 'bard-sidenav, conversations-list, project-sidenav-list, nav, header, rich-textarea, query-box, [role="navigation"], [role="menu"], [role="listbox"]'
   const FORBIDDEN_TOKENS = new Set([
@@ -40,11 +42,11 @@
   const compact = s => (s || '').replace(/\s+/g, '')
   const body = turn => turn.querySelector?.('message-content, .model-response-text, .markdown, .message-text-content') || turn
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
-  const path = () => location.origin + location.pathname.replace(/\/$/, '')
   const chatIdOfPath = p => {
     const m = (p || '').match(/^\/(?:u\/\d+\/)?(?:app\/([\w-]+)|notebook\/[\w-]+\/(?:app\/)?([\w-]+)|gem\/[\w-]+\/([\w-]+))\/?$/)
     return m ? (m[1] || m[2] || m[3] || '') : ''
   }
+  const path = () => location.origin + location.pathname.replace(/\/$/, '')
   const accountPrefix = () => (location.pathname.match(/^(\/u\/\d+)(?:\/|$)/)?.[1] || '')
   const isSavedChatPath = () => Boolean(chatIdOfPath(location.pathname))
   const isNotebookPath = () => /^\/(u\/\d+\/)?notebook\/[\w-]+(?:\/(?:app\/)?[\w-]+)?\/?$/.test(location.pathname)
@@ -73,6 +75,20 @@
   let destroyed = false
   const clickedButtons = new WeakMap()
   const pendingVerify = new WeakSet()
+
+  function smartClick(el) {
+    if (!el) return
+    try {
+      el.dispatchEvent(new Event('pointerdown', {bubbles: true, cancelable: true}))
+      el.dispatchEvent(new Event('mousedown', {bubbles: true, cancelable: true}))
+      el.dispatchEvent(new Event('mouseup', {bubbles: true, cancelable: true}))
+    } catch {}
+    el.click()
+  }
+
+  function dedupeInnermost(elements) {
+    return elements.filter(el => !elements.some(other => other !== el && el.contains?.(other)))
+  }
 
   function purgeStaleSurfaces() {
     const rootEl = document.documentElement
@@ -176,16 +192,29 @@
     return 'https://gemini.google.com' + accountPrefix() + '/notebook/' + nbId
   }
 
+  function cleanDisplayTitle(raw) {
+    const t = normalize(raw || '')
+      .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
+      .replace(/\s*[-–—|·]\s*Gemini\s+Notebook\s*$/i, '')
+      .replace(/\s*[-–—|·]\s*NotebookLM\s*$/i, '')
+      .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
+      .trim()
+    return (!t || GENERIC_TITLE_RE.test(t)) ? '' : t
+  }
+
   function readNotebookHeading() {
     const heading = document.querySelector(
       'project-chat-window h1, project-chat-window [data-test-id="notebook-title"], .notebook-title, notebook-header h1, [data-test-id="project-title"]'
     )
     if (heading) {
-      const txt = normalize(heading.innerText || heading.textContent || '')
+      const txt = cleanDisplayTitle(heading.innerText || heading.textContent || '')
       if (txt) return txt
     }
     const titleInput = document.querySelector('notebook-header input, input.title-input')
-    if (titleInput?.value && normalize(titleInput.value)) return normalize(titleInput.value)
+    if (titleInput?.value) {
+      const txt = cleanDisplayTitle(titleInput.value)
+      if (txt) return txt
+    }
     return ''
   }
 
@@ -213,14 +242,14 @@
       const nbId = extractNotebookIdFromHref(a.getAttribute('href') || '')
       if (!nbId) continue
       const labelNode = a.querySelector('.title-text, [data-test-id="notebook-title"], span') || a
-      const rawTitle = normalize(labelNode.innerText || labelNode.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || '')
+      const rawTitle = cleanDisplayTitle(labelNode.innerText || labelNode.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || '')
       if (/^(new notebook|新建笔记本|all notebooks|所有笔记本)$/i.test(rawTitle)) continue
       const existing = byId.get(nbId)
       const active = isLinkMarkedActive(a)
       if (!existing) {
         byId.set(nbId, {
           id: nbId,
-          title: rawTitle || `Notebook ${nbId.slice(0, 8)}`,
+          title: rawTitle || `Notebook ${nbId.slice(0, 6)}`,
           url: buildGeminiNotebookUrl(nbId),
           active
         })
@@ -232,11 +261,11 @@
 
     const currentNbId = extractNotebookIdFromHref(location.pathname)
     if (currentNbId) {
-      const heading = readNotebookHeading() || getCurrentChatTitle()
+      const heading = readNotebookHeading()
       const prev = byId.get(currentNbId)
       byId.set(currentNbId, {
         id: currentNbId,
-        title: heading || prev?.title || `Notebook ${currentNbId.slice(0, 8)}`,
+        title: heading || prev?.title || `Notebook ${currentNbId.slice(0, 6)}`,
         url: buildGeminiNotebookUrl(currentNbId),
         active: true
       })
@@ -252,7 +281,7 @@
       const hasSubChat = /^\/(u\/\d+\/)?notebook\/[\w-]+\/(?:app\/)?[\w-]+/.test(location.pathname)
       return {
         id: pathNbId,
-        title: hit?.title || readNotebookHeading() || getCurrentChatTitle() || 'Notebook',
+        title: cleanDisplayTitle(hit?.title || readNotebookHeading()) || 'Notebook',
         url: buildGeminiNotebookUrl(pathNbId),
         onNotebookPage: !hasSubChat
       }
@@ -261,7 +290,7 @@
     if (activeInSidebar) {
       return {
         id: activeInSidebar.id,
-        title: activeInSidebar.title,
+        title: cleanDisplayTitle(activeInSidebar.title) || 'Notebook',
         url: activeInSidebar.url,
         onNotebookPage: false
       }
@@ -271,7 +300,9 @@
 
   function syncNotebooksToWorker() {
     if (!isAlive()) return
-    const list = collectNotebooksOnPage().map(({id, title, url}) => ({id, title, url}))
+    const list = collectNotebooksOnPage()
+      .map(({id, title, url}) => ({id, title: cleanDisplayTitle(title), url}))
+      .filter(x => x.id && x.url)
     if (!list.length) return
     const digest = JSON.stringify(list)
     if (digest === lastNotebooksDigest) return
@@ -303,21 +334,17 @@
       const hit = links.find(a => extractChatIdFromHref(a.getAttribute('href') || '') === currentId)
       if (hit) {
         const titleNode = hit.querySelector('[data-test-id="conversation-title"], .title-text') || hit
-        const txt = normalize(titleNode.innerText || titleNode.textContent || hit.getAttribute('aria-label') || '')
+        const txt = cleanDisplayTitle(titleNode.innerText || titleNode.textContent || hit.getAttribute('aria-label') || '')
         if (txt) return txt
       }
     }
     const headerTitle = document.querySelector('[data-test-id="conversation-title-button"], top-bar-actions .conversation-title, .conversation-title-text')
     if (headerTitle) {
-      const txt = normalize(headerTitle.innerText || headerTitle.textContent || '')
+      const txt = cleanDisplayTitle(headerTitle.innerText || headerTitle.textContent || '')
       if (txt) return txt
     }
-    const docTitle = normalize(document.title || '')
-      .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
-      .replace(/\s*[-–—|·]\s*Gemini\s+Notebook\s*$/i, '')
-      .replace(/\s*[-–—|·]\s*NotebookLM\s*$/i, '')
-      .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
-    if (docTitle && !/^(Google\s+Gemini|Gemini|Gemini\s+Notebook|NotebookLM)$/i.test(docTitle)) return docTitle
+    const docTitle = cleanDisplayTitle(document.title || '')
+    if (docTitle) return docTitle
     return nbHeading || ''
   }
 
@@ -379,7 +406,7 @@
     renameBusy = true
     renameAttemptedIds.add(targetChatId)
     try {
-      menuTrigger.click()
+      smartClick(menuTrigger)
       const renameItem = await wait(() => {
         const items = [...document.querySelectorAll('[data-test-id="rename-button"], [role="menuitem"], gem-menu-item, button.mat-mdc-menu-item')]
           .filter(el => isVisible(el))
@@ -388,9 +415,9 @@
           if (/delete|remove|删除|刪除|置顶|pin/i.test(txt)) return false
           if (el.matches?.('[data-test-id="rename-button"]')) return true
           if (/^(rename|rename chat|重命名|重新命名|修改名称)$/i.test(txt)) return true
-          const icons = [...(el.querySelectorAll?.('mat-icon') || [])]
+          const icons = [...(el.querySelectorAll?.('mat-icon, .google-symbols') || [])]
           const hasEditIcon = icons.some(ic => /^(edit|drive_file_rename_outline)$/i.test(
-            ic.getAttribute('fonticon') || ic.getAttribute('data-mat-icon-name') || normalize(ic.textContent)
+            ic.getAttribute?.('fonticon') || ic.getAttribute?.('data-mat-icon-name') || normalize(ic.textContent)
           ))
           return hasEditIcon && /rename|重命名|重新命名/i.test(txt)
         }) || null
@@ -402,7 +429,7 @@
         return false
       }
 
-      ;(renameItem.querySelector?.('button') || renameItem).click()
+      smartClick(renameItem.querySelector?.('button') || renameItem)
 
       const input = await wait(() => {
         const candidates = [
@@ -432,7 +459,7 @@
         : null
 
       if (saveBtn) {
-        saveBtn.click()
+        smartClick(saveBtn)
       } else {
         input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}))
       }
@@ -498,7 +525,7 @@
       foldBar?.remove()
       for (const {row} of branchRows) {
         row.style.display = ''
-        row.style.borderLeft = '2px solid #5d9841'
+        row.style.borderLeft = '2px solid #10b981'
         row.style.marginLeft = '6px'
       }
       return
@@ -509,7 +536,7 @@
       foldBar.id = 'acw-sidebar-fold-bar'
       foldBar.type = 'button'
       foldBar.setAttribute('data-acw-owner', INSTANCE_ID)
-      foldBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;width:calc(100% - 16px);margin:4px 8px 6px;padding:6px 11px;border-radius:999px;border:1px solid #88aa6c55;background:#eaf4d744;color:inherit;font:600 12px/1.4 system-ui,sans-serif;cursor:pointer;text-align:left'
+      foldBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;width:calc(100% - 16px);margin:4px 8px 6px;padding:5px 11px;border-radius:999px;border:1px solid rgba(148,163,184,0.28);background:rgba(148,163,184,0.1);color:inherit;font:500 12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;cursor:pointer;text-align:left'
       foldBar.onclick = e => {
         e.preventDefault()
         e.stopPropagation()
@@ -523,7 +550,7 @@
     let hiddenCount = 0
     for (const {row, cid} of branchRows) {
       const isCurrent = cid === currentChatId
-      row.style.borderLeft = '2px solid #5d9841'
+      row.style.borderLeft = '2px solid #10b981'
       row.style.marginLeft = '6px'
       if (collapsed && !isCurrent) {
         row.style.display = 'none'
@@ -535,7 +562,7 @@
 
     const labelText = collapsed
       ? `⑂ 已折叠收纳 ${hiddenCount || branchRows.length} 条侧边分支 · 点击展开`
-      : `⑂ 侧边分支 (${branchRows.length}) · 点击折叠收起`
+      : `⑂ 侧边分支 (${branchRows.length}) · 点击收起`
     if (foldBar.textContent !== labelText) foldBar.textContent = labelText
   }
 
@@ -628,10 +655,10 @@
     if (!badge.dataset) badge.dataset = {}
     badge.dataset.acwOwner = INSTANCE_ID
     badge.setAttribute('data-acw-owner', INSTANCE_ID)
-    badge.style.cssText = 'all:initial;position:fixed;right:14px;bottom:14px;z-index:2147483647;font:600 12px/1.5 system-ui;color:#f4fff8;background:#123d34;border-radius:10px;padding:7px 12px;box-shadow:0 4px 16px #092d2e33;pointer-events:none'
-    badge.textContent = '⚡ 已自动放行权限 · ' + label
+    badge.style.cssText = 'all:initial;position:fixed;right:14px;bottom:14px;z-index:2147483647;font:500 12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#f8fafc;background:rgba(15,23,42,0.92);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.12);border-radius:999px;padding:6px 12px;box-shadow:0 8px 24px rgba(15,23,42,0.22);pointer-events:none'
+    badge.textContent = '⚡ 已自动放行 · ' + label
     document.documentElement.append(badge)
-    setTimeout(() => badge.remove(), 1800)
+    setTimeout(() => badge.remove(), 1600)
   }
 
   function scanAndApprove() {
@@ -724,14 +751,15 @@
     const root = host.attachShadow({mode: 'closed'})
     const style = document.createElement('style')
     style.textContent = [
-      '.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font:13px/1.5 system-ui,sans-serif;color:#f4fff8;background:#123d34;border-radius:14px;box-shadow:0 8px 28px #092d2e3d;padding:8px 11px}',
-      'span{margin-right:2px}',
-      'input{font:13px/1.4 system-ui,sans-serif;color:#12352d;background:#f5faf4;border:1px solid #9ec4a9;border-radius:9px;padding:6px 10px;min-width:210px;flex:1;outline:none}',
-      'input:focus{border-color:#d6f777;box-shadow:0 0 0 2px #d6f77755}',
-      'button{font:600 12.5px/1.3 system-ui,sans-serif;color:#12352d;background:#d6f777;border:0;border-radius:9px;cursor:pointer;padding:7px 11px;white-space:nowrap}',
-      'button.alt{background:#215549;color:#ebfff3}',
-      'button:hover{background:white;color:#12352d}',
-      'button:disabled{opacity:.55;cursor:default}'
+      '.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font:12.5px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;color:#f8fafc;background:rgba(15,23,42,0.93);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.12);border-radius:12px;box-shadow:0 10px 30px rgba(15,23,42,0.26);padding:6px 8px}',
+      'span{margin:0 4px;color:#e2e8f0}',
+      'input{font:12.5px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#0f172a;background:#f8fafc;border:1px solid rgba(255,255,255,0.2);border-radius:8px;padding:5px 9px;min-width:200px;flex:1;outline:none}',
+      'input:focus{background:#ffffff;box-shadow:0 0 0 2px rgba(16,185,129,0.45)}',
+      'button{font:600 12px/1.3 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#0f172a;background:#f8fafc;border:0;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap;transition:background .15s,opacity .15s}',
+      'button.alt{background:rgba(255,255,255,0.1);color:#e2e8f0;font-weight:500}',
+      'button:hover{background:#10b981;color:#ffffff}',
+      'button.alt:hover{background:rgba(255,255,255,0.18);color:#ffffff}',
+      'button:disabled{opacity:.5;cursor:default}'
     ].join('')
     const box = document.createElement('div')
     box.className = 'bar'
@@ -759,7 +787,7 @@
           try { await fn() } catch (error) {
             const msg = String(error?.message || error)
             const actionsMap = /刷新/.test(msg)
-              ? {'立即刷新页面': () => location.reload(), '关闭': {run: () => host.remove(), alt: true}}
+              ? {'刷新': () => location.reload(), '关闭': {run: () => host.remove(), alt: true}}
               : {'关闭': {run: () => host.remove(), alt: true}}
             show(msg, actionsMap)
           } finally { button.disabled = false }
@@ -774,7 +802,7 @@
     if (!el) return null
     if (el.closest?.('rich-textarea, query-box, input, textarea, [contenteditable="true"], button')) return null
     const standard = el.closest?.(
-      'model-response, [data-test-id="model-response"], user-query, [data-test-id="user-query"], response-container, [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant, [data-role="user"], .from-user-container, .user-message, .chat-message-user'
+      'model-response, section[data-test-id="model-response"], [data-test-id="model-response"], user-query, section[data-test-id="user-query"], [data-test-id="user-query"], response-container, [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant, [data-role="user"], .from-user-container, .user-message, .chat-message-user'
     )
     if (standard) return standard
     if (isNotebookPath() || isNotebookLmHost || el.closest?.('project-chat-window')) {
@@ -788,7 +816,7 @@
     const seen = new Set()
     const out = []
     for (const raw of document.querySelectorAll(ANSWER_SEL)) {
-      const outer = raw.closest?.('model-response, [data-test-id="model-response"], [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant') || raw
+      const outer = raw.closest?.('model-response, section[data-test-id="model-response"], [data-test-id="model-response"], [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant') || raw
       if (!seen.has(outer)) {
         seen.add(outer)
         out.push(outer)
@@ -819,7 +847,7 @@
     if (!quote) return
 
     const answerTurns = getAnswerTurns()
-    const outerAnswer = turn.closest?.('model-response, [data-test-id="model-response"], [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant') ||
+    const outerAnswer = turn.closest?.('model-response, section[data-test-id="model-response"], [data-test-id="model-response"], [data-role="assistant"], .to-user-container, .assistant-message, .chat-message-assistant') ||
       (turn.matches?.(ANSWER_SEL) ? turn : null)
     const turnIndex = outerAnswer ? answerTurns.indexOf(outerAnswer) : -1
     const isAnswerTurn = Boolean(outerAnswer) || Boolean(turn.querySelector?.(ANSWER_SEL))
@@ -831,8 +859,8 @@
     const rect = range.getBoundingClientRect()
     const {show, host} = surface()
     bubble = host
-    host.style.left = Math.max(8, Math.min(innerWidth - 460, rect.left)) + 'px'
-    host.style.top = (rect.top > 68 ? rect.top - 58 : Math.min(innerHeight - 68, rect.bottom + 48)) + 'px'
+    host.style.left = Math.max(8, Math.min(innerWidth - 430, rect.left)) + 'px'
+    host.style.top = (rect.top > 64 ? rect.top - 52 : Math.min(innerHeight - 64, rect.bottom + 42)) + 'px'
     const signature = isAnswerTurn ? fingerprint(outerAnswer || turn) : Promise.resolve('')
 
     const input = document.createElement('input')
@@ -841,10 +869,10 @@
     const inSidebar = settings.openMode === 'embed'
     const directNotebookMode = Boolean(activeNb?.onNotebookPage || isNotebookLmHost)
     input.placeholder = directNotebookMode
-      ? (inSidebar ? '输入 Notebook 侧边问题，回车直接在右侧栏回答…' : '输入 Notebook 问题，回车在新分页回答…')
+      ? '输入侧边问题，回车回答…'
       : role === 'answer'
-        ? (inSidebar ? '输入侧边问题，回车直接在右侧栏创建分支回答…' : '输入追问，回车直接在新分页分支回答…')
-        : '输入补充追问（可选）…'
+        ? (inSidebar ? '输入追问，回车在右侧栏分支回答…' : '输入追问，回车在新分页分支回答…')
+        : '输入补充追问…'
     input.onfocus = () => { bubbleFocused = true }
     input.onblur = () => { bubbleFocused = false }
 
@@ -864,13 +892,8 @@
         useNotebook: Boolean(useNotebook || directNotebookMode),
         launch
       })
-      const doneMsg = !launch
-        ? '已存入工作台侧栏'
-        : (useNotebook || directNotebookMode)
-          ? '已在右侧边栏启动 Notebook 侧边回答'
-          : (inSidebar ? '已在右侧边栏启动分支回答' : '已创建分支并开始回答')
-      show(doneMsg)
-      setTimeout(() => host.remove(), 1400)
+      show(launch ? '已在侧栏启动分支' : '已保存摘录')
+      setTimeout(() => host.remove(), 1100)
     }
 
     input.onkeydown = e => {
@@ -883,17 +906,10 @@
       }
     }
 
-    const primaryLabel = directNotebookMode
-      ? '⑂ Notebook 侧边回答'
-      : (inSidebar ? '⑂ 侧边回答' : '⑂ 分支回答')
     const actions = {
-      [primaryLabel]: () => submitCapture(true, directNotebookMode)
+      '⑂ 侧边追问': () => submitCapture(true, directNotebookMode),
+      '摘录': {run: () => submitCapture(false, false), alt: true}
     }
-    if (activeNb && !directNotebookMode) {
-      const shortNb = (activeNb.title || 'Notebook').slice(0, 10)
-      actions[`📓 ${shortNb} 新对话`] = {run: () => submitCapture(true, true), alt: true}
-    }
-    actions['仅存侧栏'] = {run: () => submitCapture(false, false), alt: true}
 
     show('', actions, input)
   }
@@ -925,7 +941,7 @@
       if (!isAlive()) throw Error('扩展已更新')
       const result = await read()
       if (result) return result
-      await pause(200)
+      await pause(180)
     }
     throw Error('未确认原生分支，请勿在原会话中发送。')
   }
@@ -935,6 +951,7 @@
       'project-chat-window rich-textarea .ql-editor[contenteditable="true"]',
       'rich-textarea .ql-editor[contenteditable="true"]',
       'rich-textarea [contenteditable="true"][role="textbox"]',
+      '[data-chat-composer-dock] [data-test-id="prompt-input"][data-lexical-editor="true"]',
       'div.ql-editor[contenteditable="true"]',
       '[contenteditable="true"][aria-label*="Ask Gemini" i]',
       '[contenteditable="true"][role="textbox"]',
@@ -964,34 +981,66 @@
 
   function findMoreOptionsButton(turn) {
     const scope = turn.closest?.('.conversation-container') || turn
-    const direct = scope.querySelector(
-      '[data-test-id="more-menu-button"] button, button[data-test-id="more-menu-button"], button[aria-label="Show more options"], button[aria-label="More options"], button[aria-label*="more options" i], button[aria-label*="更多选项"], button[aria-label*="更多操作"], button[aria-label="更多"], button[aria-label*="顯示更多"], button[mattooltip*="更多"], button[mattooltip*="More" i]'
+    // 1. Explicit test IDs (Angular & React Gemini)
+    const byTestId = scope.querySelector(
+      '[data-test-id="more-menu-button"] button, button[data-test-id="more-menu-button"], [data-testid="response-more-button"] button, button[data-testid="response-more-button"]'
     )
-    if (direct) return direct
-    for (const icon of scope.querySelectorAll('mat-icon')) {
-      const name = (icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
-      if (name === 'more_vert' || name === 'more_horiz') {
-        const btn = icon.closest('button')
-        if (btn) return btn
+    if (byTestId) return byTestId
+
+    // 2. Aria-label / tooltip matching ("More actions", "More options", "Show more options", "More", "更多...")
+    const actionBars = [...scope.querySelectorAll(ACTION_BAR_SEL)]
+    const roots = actionBars.length ? [...actionBars, scope] : [scope]
+    for (const r of roots) {
+      for (const btn of r.querySelectorAll('button, [role="button"]')) {
+        const meta = [
+          btn.getAttribute('aria-label'),
+          btn.getAttribute('mattooltip'),
+          btn.getAttribute('title'),
+          btn.getAttribute('data-test-id'),
+          btn.getAttribute('data-testid')
+        ].filter(Boolean).join(' ')
+        if (/\b(more|more actions|more options|show more|show more options|response-more-button)\b|更多|更多选项|更多操作|顯示更多/i.test(meta)) {
+          return btn
+        }
+        for (const icon of (btn.querySelectorAll?.('mat-icon, .google-symbols, .material-symbols-outlined') || [])) {
+          const name = (icon.getAttribute?.('fonticon') || icon.getAttribute?.('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
+          if (name === 'more_vert' || name === 'more_horiz') return btn
+        }
       }
+    }
+
+    // 3. Last menu-popup trigger inside the response's own action bar
+    for (const bar of actionBars) {
+      const popupBtns = [...bar.querySelectorAll('button[aria-haspopup="menu"], button[aria-haspopup="true"]')]
+      if (popupBtns.length) return popupBtns[popupBtns.length - 1]
     }
     return null
   }
 
   function findBranchMenuItem() {
-    const byId = [...document.querySelectorAll('[data-test-id="branch-button"]')].filter(x => x.getClientRects().length)
-    if (byId.length === 1) return byId[0]
-    const candidates = [...document.querySelectorAll('[role="menuitem"], mat-menu-item, gem-menu-item, .cdk-overlay-container button')].filter(el => {
+    // 1. Explicit branch-button test ID (dedupe wrapper + inner button!)
+    const byIdRaw = [...document.querySelectorAll('[data-test-id="branch-button"], [data-testid*="branch" i]')].filter(x => x.getClientRects().length > 0)
+    const byId = dedupeInnermost(byIdRaw)
+    if (byId.length >= 1) return byId[0]
+
+    // 2. Menu item text or branch icon (dedupe <gem-menu-item> wrapper vs inner <button>!)
+    const rawCandidates = [...document.querySelectorAll(
+      '[role="menuitem"], mat-menu-item, gem-menu-item, .mat-mdc-menu-item, .cdk-overlay-container button, [role="menu"] button'
+    )].filter(el => {
       if (!el.getClientRects().length) return false
       const label = normalize(el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')
-      if (/branch in new chat|在新对话中创建分支|在新對話中建立分支|创建分支|分叉对话/i.test(label)) return true
-      for (const icon of (el.querySelectorAll?.('mat-icon') || [])) {
-        const name = (icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
+      if (/delete|remove|删除|刪除/i.test(label)) return false
+      if (/\bbranch\b|branch in new chat|branch into new chat|branch chat|在新对话中创建分支|在新對話中建立分支|创建分支|建立分支|分支对话|分叉对话/i.test(label)) {
+        return true
+      }
+      for (const icon of (el.querySelectorAll?.('mat-icon, .google-symbols, .material-symbols-outlined') || [])) {
+        const name = (icon.getAttribute?.('fonticon') || icon.getAttribute?.('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
         if (name === 'call_split' || name === 'fork_right' || name === 'alt_route') return true
       }
       return false
     })
-    return candidates.length === 1 ? candidates[0] : null
+    const candidates = dedupeInnermost(rawCandidates)
+    return candidates.length >= 1 ? candidates[0] : null
   }
 
   function findSendButton() {
@@ -1018,8 +1067,8 @@
     }
     return [...document.querySelectorAll('button')].find(btn => {
       if (!isVisible(btn) || isDisabled(btn) || btn.closest?.('.send-button.stop')) return false
-      for (const icon of (btn.querySelectorAll?.('mat-icon') || [])) {
-        const name = (icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
+      for (const icon of (btn.querySelectorAll?.('mat-icon, .google-symbols') || [])) {
+        const name = (icon.getAttribute?.('fonticon') || icon.getAttribute?.('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
         if (name === 'send' || name === 'arrow_upward') return true
       }
       const txt = normalize(btn.textContent)
@@ -1042,8 +1091,8 @@
       const target = el?.tagName === 'BUTTON' ? el : el?.closest?.('button') || el
       if (target && isVisible(target)) return true
     }
-    for (const icon of document.querySelectorAll('button mat-icon')) {
-      const name = (icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
+    for (const icon of document.querySelectorAll('button mat-icon, button .google-symbols')) {
+      const name = (icon.getAttribute?.('fonticon') || icon.getAttribute?.('data-mat-icon-name') || normalize(icon.textContent)).toLowerCase()
       if ((name === 'stop' || name === 'stop_circle') && isVisible(icon.closest('button'))) return true
     }
     const turns = getAnswerTurns()
@@ -1099,6 +1148,9 @@
   async function locateTargetTurn(job) {
     const normQuote = normalize(job.quote)
     const compactQuote = compact(job.quote)
+    const headSlice = compactQuote.slice(0, 22)
+    const tailSlice = compactQuote.slice(-22)
+
     return wait(async () => {
       const turns = getAnswerTurns()
       if (!turns.length) return null
@@ -1107,8 +1159,18 @@
       if (!candidates.length && compactQuote.length >= 6) {
         candidates = turns.filter(el => compact(body(el).innerText || body(el).textContent || '').includes(compactQuote))
       }
-      if (!candidates.length) return null
-      // Unique quote match: return directly! Never fail because responsive 420px layout or thinking blocks changed turn hash.
+      if (!candidates.length && headSlice.length >= 12) {
+        candidates = turns.filter(el => {
+          const c = compact(body(el).innerText || body(el).textContent || '')
+          return c.includes(headSlice) || c.includes(tailSlice)
+        })
+      }
+      if (!candidates.length) {
+        if (typeof job.turnIndex === 'number' && job.turnIndex >= 0 && job.turnIndex < turns.length) {
+          return turns[job.turnIndex]
+        }
+        return null
+      }
       if (candidates.length === 1) return candidates[0]
 
       if (job.anchor) {
@@ -1117,27 +1179,33 @@
           if (await fingerprint(el) === job.anchor) exactHash.push(el)
         }
         if (exactHash.length === 1) return exactHash[0]
+        if (exactHash.length > 1) return 'AMBIGUOUS_DUPLICATE'
       }
       if (typeof job.turnIndex === 'number' && job.turnIndex >= 0 && candidates.includes(turns[job.turnIndex])) {
         return turns[job.turnIndex]
       }
-      return candidates[candidates.length - 1]
-    }, 14000).catch(() => null)
+      return 'AMBIGUOUS_DUPLICATE'
+    }, 15000).catch(() => null)
   }
 
   async function fork(job, show) {
     const sourceChatId = chatIdOfPath(new URL(job.source).pathname)
-    show(job.isEmbed ? '正在侧边页面定位原回答并创建分支…' : '正在定位原回答并创建分支…')
+    show('正在创建分支…')
     const turn = await locateTargetTurn(job)
 
+    if (turn === 'AMBIGUOUS_DUPLICATE') {
+      throw Error('发现相同回答，无法安全定位。')
+    }
+
     if (!turn) {
-      show(job.notebookUrl ? '正在侧边 Notebook 新对话中回答…' : '正在侧边新对话中带引用回答…')
+      show('正在开启侧边新对话…')
       await request('fallback')
       return 'auto-fallback'
     }
 
-    // Scroll to the bottom action bar (<message-actions>) of tall responses so ⋮ More options is mounted & visible!
-    const actionZone = turn.querySelector?.('message-actions') || turn
+    const actionZone = turn.querySelector?.(ACTION_BAR_SEL) ||
+      turn.closest?.('.conversation-container')?.querySelector?.(ACTION_BAR_SEL) ||
+      turn
     actionZone.scrollIntoView?.({block: 'end'})
     for (const target of [turn, turn.querySelector?.('response-container'), actionZone].filter(Boolean)) {
       try {
@@ -1147,14 +1215,14 @@
       } catch {}
     }
 
-    const more = await wait(() => findMoreOptionsButton(turn), 3500).catch(() => null)
+    const more = await wait(() => findMoreOptionsButton(turn), 4500).catch(() => null)
     if (!more) {
-      show(job.notebookUrl ? '此回答无分叉菜单，正在侧边 Notebook 新对话中回答…' : '此回答无分叉菜单，正在侧边新对话中回答…')
+      show('此回答无分叉菜单，正在开启侧边新对话…')
       await request('fallback')
       return 'auto-fallback'
     }
     if (chatIdOfPath(location.pathname) !== sourceChatId || !more.isConnected) throw Error('原会话已变化。')
-    more.click()
+    smartClick(more)
 
     let sawOpenMenuAt = 0
     const item = await wait(() => {
@@ -1163,22 +1231,21 @@
       const menuOpen = document.querySelector('[role="menu"], .mat-mdc-menu-panel, gem-popover-menu')
       if (menuOpen && isVisible(menuOpen)) {
         if (!sawOpenMenuAt) sawOpenMenuAt = Date.now()
-        else if (Date.now() - sawOpenMenuAt >= 900) return 'NO_BRANCH_OPTION'
+        else if (Date.now() - sawOpenMenuAt >= 1300) return 'NO_BRANCH_OPTION'
       }
       return null
-    }, 3000).catch(() => null)
+    }, 4000).catch(() => null)
 
     if (!item || item === 'NO_BRANCH_OPTION') {
       dismissOpenMenus()
-      show(job.notebookUrl ? '此会话无分叉按钮，正在侧边 Notebook 中发起新对话…' : '此会话无分叉按钮，正在侧边新会话中带引用回答…')
+      show('此对话无分叉项，正在开启侧边新对话…')
       await request('fallback')
       return 'auto-fallback'
     }
 
     if (chatIdOfPath(location.pathname) !== sourceChatId) throw Error('原会话已变化。')
-    show('正在创建侧边分支…')
     const command = item.querySelector?.('button') || item
-    command.click()
+    smartClick(command)
     await wait(() => {
       const nowId = chatIdOfPath(location.pathname)
       return Boolean(nowId && nowId !== sourceChatId)
@@ -1195,7 +1262,6 @@
     } else {
       editor.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}))
     }
-    // Verify submission actually landed; retry once after 1.1s if draft is still sitting in editor!
     await pause(1100)
     if (isAlive() && editor.isConnected && readEditorText(editor) && !isGenerating()) {
       editor.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: ''}))
@@ -1225,33 +1291,28 @@
     const renderWaiting = text => {
       const actions = {}
       if (!keepOpen && !job.isEmbed) {
-        actions['保留此分页'] = {
+        actions['保留分页'] = {
           run: () => {
             keepOpen = true
-            renderWaiting('⚡ 正在等待回答（完成后将保留此分页）…')
+            renderWaiting('正在生成并同步结论…')
           },
           alt: true
         }
       }
-      actions[job.isEmbed ? '同步当前内容' : '立即采纳并关闭'] = {
+      actions[job.isEmbed ? '立即同步' : '采纳并关闭'] = {
         run: async () => {
           await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
           host.remove()
         }
       }
-      actions['收起'] = {run: () => host.remove(), alt: true}
+      actions['✕'] = {run: () => host.remove(), alt: true}
       show(text, actions)
     }
 
-    const nbPrefix = job.mode === 'notebook' ? 'Notebook ' : ''
     if (job.isEmbed) {
-      renderWaiting(`⚡ 已发送 ${nbPrefix}侧边问题 · 正在生成并同步结论…`)
+      renderWaiting('⚡ 正在生成并自动同步结论…')
     } else {
-      renderWaiting(
-        job.autoClose
-          ? `⚡ 已自动发送 ${nbPrefix}问题 · 回答完成后将自动保存结论并关闭此分页…`
-          : `⚡ 已自动发送 ${nbPrefix}问题 · 正在同步回答到工作台…`
-      )
+      renderWaiting(job.autoClose ? '⚡ 回答完成后将自动保存并关闭分页…' : '⚡ 正在同步回答…')
     }
 
     let bound = job.mode === 'native' || job.mode === 'bound'
@@ -1312,23 +1373,21 @@
           closeTab: !keepOpen && !job.isEmbed
         })
         if (job.isEmbed) {
-          show('✓ 回答已同步到对话树结论，可继续在此侧边页追问。', {
-            '收起提示': {run: () => host.remove(), alt: true}
-          })
-          setTimeout(() => host.remove(), 2600)
+          show('✓ 已同步到分支结论')
+          setTimeout(() => host.remove(), 1800)
         } else if (keepOpen) {
-          show('✓ 回答已自动保存到工作台结论。', {
-            '关闭此分页': () => request('cancel', {closeTab: true}),
-            '收起': {run: () => host.remove(), alt: true}
+          show('✓ 已同步结论', {
+            '关闭分页': () => request('cancel', {closeTab: true}),
+            '✕': {run: () => host.remove(), alt: true}
           })
         }
         return true
       }
     }
     if (!isAlive()) return true
-    show('等待回答超时，可继续查看或手动采纳结论。', {
-      [job.isEmbed ? '同步结论' : '采纳并关闭分页']: () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
-      '收起': {run: () => host.remove(), alt: true}
+    show('等待超时，可手动同步', {
+      [job.isEmbed ? '同步结论' : '采纳并关闭']: () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
+      '✕': {run: () => host.remove(), alt: true}
     })
     return true
   }
@@ -1336,7 +1395,10 @@
   async function run(job) {
     if (job.settings) settings = {...settings, ...job.settings}
     const {host, show} = surface()
-    host.style.cssText += ';top:10px;left:12px;right:12px;'
+    // In embedded Side Panel, keep status pill compact at bottom-right above input so Gemini's header stays clean!
+    host.style.cssText += job.isEmbed
+      ? ';bottom:82px;right:12px;'
+      : ';top:12px;right:14px;'
     const close = () => { host.remove(); request('cancel').catch(() => {}) }
     const native = job.mode === 'native' || job.mode === 'bound'
 
@@ -1346,8 +1408,8 @@
         if (forkStatus === 'auto-fallback') return
       } catch (e) {
         show(e.message, {
-          [job.notebookUrl ? '改用侧边 Notebook 新会话' : '改用空白会话']: () => request('fallback'),
-          ...(!job.isEmbed ? {'关闭此分页': {run: () => request('cancel', {closeTab: true}), alt: true}} : {'收起': {run: close, alt: true}})
+          '改用新会话': () => request('fallback'),
+          ...(!job.isEmbed ? {'关闭分页': {run: () => request('cancel', {closeTab: true}), alt: true}} : {'✕': {run: close, alt: true}})
         })
         return
       }
@@ -1362,45 +1424,45 @@
     let saved = native
     const copy = async () => {
       await navigator.clipboard.writeText(job.draft)
-      render('已复制，请在下方粘贴。')
+      render('已复制追问')
     }
     const fill = async autoSend => {
       if (expected !== path() || (!native && job.mode !== 'notebook' && isSavedChatPath())) {
-        render('地址已变化，请检查会话。', false)
+        render('地址已变化，请检查会话', false)
         return
       }
       const editor = findEditor()
-      if (!editor || readEditorText(editor)) return render('输入框未就绪或已有内容，请自行粘贴。', false)
+      if (!editor || readEditorText(editor)) return render('输入框已有内容，请手动粘贴', false)
       const ok = writeDraftToEditor(editor, job.draft)
       if (ok && autoSend) {
         await triggerSendAction(editor)
-        render('已填入并发送，回答完成后可一键采纳。', false)
+        render('已发送，完成后可同步', false)
         return
       }
-      render(ok ? '请核对后发送。' : '请复制并手动粘贴。', false)
+      render(ok ? '已填入草稿' : '请复制后粘贴', false)
     }
 
     function render(label, allowFill = true) {
       show(label, {
-        ...(allowFill ? {'填入并发送': () => fill(true), '仅填入草稿': {run: () => fill(false), alt: true}} : {}),
+        ...(allowFill ? {'填入并发送': () => fill(true), '仅填入': {run: () => fill(false), alt: true}} : {}),
         '复制': {run: copy, alt: true},
         ...(!saved ? {
-          '关联此会话': async () => {
+          '关联': async () => {
             if (!isSavedChatPath() || !await request('bind', {url: location.href})) {
-              return render('请在发送后关联，或手动保存链接。', false)
+              return render('请发送后再关联', false)
             }
             saved = true
-            render('分支已关联。', false)
+            render('已关联分支', false)
           }
         } : {}),
-        [job.isEmbed ? '同步最新回答' : '采纳回答并关闭']: async () => {
+        [job.isEmbed ? '同步回答' : '采纳并关闭']: async () => {
           await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
           host.remove()
         },
-        '收起': {run: close, alt: true}
+        '✕': {run: close, alt: true}
       })
     }
-    render(job.mode === 'notebook' ? 'Notebook 侧边对话已就绪。' : native ? '已关联侧边分支。' : '新会话 · 发送后将关联。')
+    render(job.mode === 'notebook' ? 'Notebook 就绪' : native ? '分支已就绪' : '新会话就绪')
   }
 
   chrome.runtime.onMessage.addListener((m, _sender, reply) => {
@@ -1420,7 +1482,9 @@
             await pause(450)
           }
         }
-        const list = collectNotebooksOnPage().map(({id, title, url}) => ({id, title, url}))
+        const list = collectNotebooksOnPage()
+          .map(({id, title, url}) => ({id, title: cleanDisplayTitle(title), url}))
+          .filter(x => x.id && x.url)
         reply({notebooks: list, activeNotebook: detectActiveNotebook()})
       })()
       return true

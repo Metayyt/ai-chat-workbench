@@ -4,7 +4,7 @@ import {readFileSync, readdirSync} from 'node:fs'
 import {
   branch, route, pageUrl, compose, flatten, packet, markdown, validateChild,
   normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken,
-  cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle
+  cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle, isGenericPlaceholderTitle
 } from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
@@ -106,7 +106,14 @@ test('settings default to Side Panel embed view, branch prefix renaming, sidebar
   assert.equal(normalizeSettings({openMode: 'invalid', permissionPolicy: 'bad'}).openMode, DEFAULT_SETTINGS.openMode)
 })
 
-test('branch titles get clean [分支·原对话] prefix without double-stacking and sidebar matcher identifies cluttered branch rows', () => {
+test('branch titles get clean [分支·原对话] prefix, reject generic placeholders like Conversation with Gemini, and sidebar matcher identifies branch rows', () => {
+  assert.equal(isGenericPlaceholderTitle('Conversation with Gemini'), true)
+  assert.equal(isGenericPlaceholderTitle('Google Gemini'), true)
+  assert.equal(isGenericPlaceholderTitle('New chat'), true)
+  assert.equal(isGenericPlaceholderTitle('TaoQuant'), false)
+
+  assert.equal(cleanParentTitle('Conversation with Gemini'), '')
+  assert.equal(cleanParentTitle('Conversation with Gemini - Google Gemini'), '')
   assert.equal(cleanParentTitle('分支 · 彩票尾部假设因子的拆分与重构 - Google Gemini'), '彩票尾部假设因子的拆分与重构')
   assert.equal(cleanParentTitle('[分支·量化平台] 适合orchestrator吗？'), '适合orchestrator吗？')
   const b1 = branch([], {

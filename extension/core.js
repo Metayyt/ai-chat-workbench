@@ -28,6 +28,13 @@ export function normalizeSettings(raw = {}) {
   }
 }
 
+const GENERIC_PLACEHOLDER_TITLE = /^(Google\s+Gemini|Gemini|Conversation\s+with\s+Gemini|Chat\s+with\s+Gemini|Gemini\s+Notebook|NotebookLM|New\s+chat|Untitled|新对话|新對話|与\s*Gemini\s*的对话)$/i
+
+export function isGenericPlaceholderTitle(raw) {
+  if (typeof raw !== 'string') return true
+  return GENERIC_PLACEHOLDER_TITLE.test(raw.replace(/\s+/g, ' ').trim())
+}
+
 export function cleanParentTitle(raw) {
   if (typeof raw !== 'string') return ''
   let t = raw
@@ -46,7 +53,7 @@ export function cleanParentTitle(raw) {
       .replace(/^(?:分支|侧边分支|Branch)\s*[·•:\-–—]\s*/i, '')
       .trim()
   }
-  if (/^(Google\s+Gemini|Gemini|Gemini\s+Notebook|NotebookLM|New\s+chat|新对话|新對話)$/i.test(t)) return ''
+  if (!t || GENERIC_PLACEHOLDER_TITLE.test(t)) return ''
   return t.slice(0, 60)
 }
 
@@ -128,7 +135,6 @@ export function matchApprovalGroup(rawLabels, policy = 'always') {
   return -1
 }
 
-// Normalize Google account slot: '' and '/u/0' both map to default slot '0', while '/u/1' -> '1', etc.
 export function accountSlotOfHome(homeUrl) {
   if (typeof homeUrl !== 'string') return '0'
   const m = homeUrl.match(/\/u\/(\d+)(?:\/|$)/)
@@ -140,7 +146,6 @@ export function sameGeminiAccount(homeA, homeB) {
   return accountSlotOfHome(homeA) === accountSlotOfHome(homeB)
 }
 
-// Persist only canonical, restorable chat and Notebook addresses. Never store query parameters.
 export function route(raw) {
   let url
   try { url = new URL(raw) } catch { return null }
