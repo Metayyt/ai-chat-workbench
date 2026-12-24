@@ -1,4 +1,6 @@
-import {route, pageUrl, validateChild, branch, compose, normalizeSettings} from './core.js'
+import {
+  route, pageUrl, validateChild, branch, compose, normalizeSettings, formatBranchChatTitle
+} from './core.js'
 
 const {local, session} = chrome.storage
 const panel = chrome.runtime.getURL('panel.html')
@@ -29,8 +31,20 @@ if (chrome.declarativeNetRequest?.updateSessionRules) {
   }).catch(() => {})
 }
 
-// Hot-inject fresh content script into already-open Gemini tabs on install/reload
-// so users never hit "Extension context invalidated." on long-running unrefreshed chats.
+// One-time migration to v0.3.0: switch existing v0.2.x default ('tab') to Side Panel 'embed' mode.
+const migrated = ready.then(async () => {
+  const {settings, settingsVersion = 0} = await local.get(['settings', 'settingsVersion'])
+  if (settingsVersion < 3) {
+    const cur = settings && typeof settings === 'object' ? settings : {}
+    const nextMode = cur.openMode === 'popup' ? 'popup' : 'embed'
+    await local.set({
+      settings: normalizeSettings({...cur, openMode: nextMode}),
+      settingsVersion: 3
+    })
+  }
+}).catch(() => {})
+
+// Hot-inject fresh content script into already-open Gemini tabs on install/reload.
 export async function reinjectOpenGeminiTabs() {
   if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return
   const tabs = await chrome.tabs.query({url: 'https://gemini.google.com/*'}).catch(() => [])
@@ -62,6 +76,7 @@ chrome.tabs.onRemoved.addListener(async id => {
 })
 
 async function getSettingsAndStats() {
+  await migrated
   const {settings, stats} = await local.get(['settings', 'stats'])
   return {
     settings: normalizeSettings(settings),
@@ -188,6 +203,7 @@ function appendNote(existing, answer) {
 
 async function handle(m, sender) {
   await ready
+  await migrated
   const [{nodes = [], library = []}, {settings: cfg, stats}] = await Promise.all([
     local.get(['nodes', 'library']),
     getSettingsAndStats()
@@ -202,7 +218,27 @@ async function handle(m, sender) {
   const isEmbedGemini = src?.site === 'Gemini' && sender.frameId > 0 && (!tab || tab.url === panel)
 
   if (isTopGemini || isEmbedGemini) {
-    if (m.type === 'getSettings') return {settings: cfg, stats}
+    if (m.type === 'getSettings') {
+      const branchSummaries = nodes
+        .filter(x => x.url)
+        .map(x => ({
+          id: x.id,
+          url: x.url,
+          chatId: route(x.url)?.id || '',
+          chatTitle: x.chatTitle || formatBranchChatTitle(x, cfg.branchPrefix),
+          renamed: Boolean(x.renamed),
+          status: x.status || 'linked'
+        }))
+      return {settings: cfg, stats, branches: branchSummaries}
+    }
+    if (m.type === 'markRenamed') {
+      const target = nodes.find(x => x.id === m.id || (m.url && x.url === route(m.url)?.url))
+      if (target && !target.renamed) {
+        target.renamed = true
+        await local.set({nodes})
+      }
+      return true
+    }
     if (m.type === 'approved') {
       const nextStats = {
         approvedCount: (Number(stats.approvedCount) || 0) + 1,
@@ -212,15 +248,18 @@ async function handle(m, sender) {
       await local.set({stats: nextStats})
       return nextStats
     }
-    if (m.type === 'capture' && isTopGemini) {
-      const n = branch(nodes, {...m, source: pageUrl(sender)})
+    if (m.type === 'capture') {
+      const captureSource = isEmbedGemini ? liveUrl : pageUrl(sender)
+      const n = branch(nodes, {...m, source: captureSource, branchPrefix: cfg.branchPrefix})
       const nextNodes = [n, ...nodes]
       await local.set({nodes: nextNodes})
-      const owner = (await session.get(ownerKey(tab.id)))[ownerKey(tab.id)] ?? tab.windowId
-      await session.set({['focus:' + owner]: n.id})
+      const owner = tab?.id
+        ? ((await session.get(ownerKey(tab.id)))[ownerKey(tab.id)] ?? tab.windowId)
+        : (await chrome.windows.getLastFocused().catch(() => ({id: null}))).id
+      if (owner) await session.set({['focus:' + owner]: n.id})
       if (m.launch) {
         const launchMode = n.anchor && n.role === 'answer' ? 'native' : 'fresh'
-        const launched = await launchBranchNode(n, launchMode, owner, cfg, tab.id)
+        const launched = await launchBranchNode(n, launchMode, owner, cfg, isTopGemini ? tab.id : null)
         return {id: n.id, ...launched}
       }
       return {id: n.id}
@@ -233,12 +272,15 @@ async function handle(m, sender) {
     if (!n || (route(n.source)?.site === 'Gemini' && route(n.source).home !== src.home)) return null
 
     if (m.type === 'hello') {
+      const chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       const payload = {
         id: n.id,
         source: n.source,
         quote: n.quote,
         anchor: n.anchor,
         draft: compose(n),
+        chatTitle,
+        autoRename: Boolean(cfg.autoRenameBranch),
         autoSubmit: Boolean(job.autoSubmit),
         autoClose: Boolean(job.autoClose && !isEmbedGemini),
         isEmbed: isEmbedGemini,
@@ -252,6 +294,7 @@ async function handle(m, sender) {
       }
       if (job.phase === 'forking' && job.mode === 'native' && src.id && src.url !== n.source && !n.url) {
         n.url = validateChild(nodes, n, src.url, 'Gemini')
+        n.chatTitle = chatTitle
         n.status = job.autoSubmit ? 'answering' : 'linked'
         await local.set({nodes})
         await session.set({[slotKey]: {...job, phase: 'answering'}})
@@ -267,10 +310,12 @@ async function handle(m, sender) {
         throw Error('会话地址未确认，请稍后再试')
       }
       if (!n.url) n.url = validateChild(nodes, n, actual.url, 'Gemini')
+      n.chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       n.status = job.autoSubmit ? 'answering' : 'linked'
       await local.set({nodes})
       const nextState = {[slotKey]: {...job, phase: 'answering'}}
-      if (!isEmbedGemini) nextState[branchTabKey(n.id)] = tab.id
+      if (isEmbedGemini) nextState.embedView = {url: actual.url, nodeId: n.id, ts: Date.now()}
+      else nextState[branchTabKey(n.id)] = tab.id
       await session.set(nextState)
       return true
     }
@@ -282,6 +327,8 @@ async function handle(m, sender) {
       if (!n.url && src?.id && src.url !== n.source) {
         try { n.url = validateChild(nodes, n, src.url, 'Gemini') } catch {}
       }
+      n.chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
+      if (m.renamed) n.renamed = true
       n.status = 'done'
       await local.set({nodes})
       await session.remove(slotKey)
@@ -295,7 +342,7 @@ async function handle(m, sender) {
     if (m.type === 'fallback' && job.mode === 'native') {
       await session.set({[slotKey]: {...job, mode: 'fresh', phase: 'init'}})
       if (isEmbedGemini) {
-        await session.set({embedView: {url: src.home, nodeId: n.id, ts: Date.now()}})
+        await session.set({embedView: {url: src.home, nodeId: n.id, ts: Date.now(), forceReload: true}})
       } else {
         await chrome.tabs.update(tab.id, {url: src.home})
       }
@@ -317,7 +364,7 @@ async function handle(m, sender) {
   if (m.type === 'getSettings') return {settings: cfg, stats}
   if (m.type === 'setSettings') {
     const next = normalizeSettings({...cfg, ...(m.settings || {})})
-    await local.set({settings: next})
+    await local.set({settings: next, settingsVersion: 3})
     return next
   }
   if (m.type === 'closeEmbed') {
@@ -330,7 +377,7 @@ async function handle(m, sender) {
   }
   if (m.type === 'remove') return local.set({library: library.filter(x => x.id !== m.id)})
   if (m.type === 'manual') {
-    const fresh = branch(nodes, {source: m.source, quote: m.quote, question: m.question})
+    const fresh = branch(nodes, {source: m.source, quote: m.quote, question: m.question, branchPrefix: cfg.branchPrefix})
     await local.set({nodes: [fresh, ...nodes]})
     return fresh.id
   }
@@ -343,6 +390,7 @@ async function handle(m, sender) {
         if (typeof m.fields[key] === 'string') n[key] = m.fields[key].slice(0, limit)
       }
       n.title = n.title.trim() || (n.question || n.quote).replace(/\s+/g, ' ').slice(0, 40)
+      if (!n.renamed) n.chatTitle = formatBranchChatTitle(n, cfg.branchPrefix)
       return local.set({nodes})
     case 'delete': {
       if (nodes.some(x => x.parent === n.id)) throw Error('请先删除下级分支')
@@ -353,6 +401,7 @@ async function handle(m, sender) {
     case 'link':
       if (n.url) throw Error('已经关联会话')
       n.url = validateChild(nodes, n, m.url, route(m.url)?.site)
+      n.chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       n.status = 'linked'
       return local.set({nodes})
     case 'closeBranchTab': {
@@ -399,10 +448,20 @@ async function handle(m, sender) {
   throw Error('操作无效')
 }
 
-// Serialize all read/modify/write operations across open panels and tabs.
+// Keep cached openMode synchronously so chrome.sidePanel.open preserves user gesture on capture!
+let cachedOpenMode = 'embed'
+migrated.then(() => local.get('settings')).then(({settings}) => {
+  cachedOpenMode = normalizeSettings(settings).openMode
+}).catch(() => {})
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && changes.settings?.newValue) {
+    cachedOpenMode = normalizeSettings(changes.settings.newValue).openMode
+  }
+})
+
 let queue = Promise.resolve()
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
-  if (m.type === 'capture' && !m.launch && sender.tab && route(pageUrl(sender))?.site === 'Gemini') {
+  if (m.type === 'capture' && sender.tab && (!m.launch || cachedOpenMode === 'embed')) {
     chrome.sidePanel.open({windowId: sender.tab.windowId}).catch(() => {})
   }
   queue = queue.then(() => handle(m, sender)).then(value => reply({value}), e => reply({error: e.message}))

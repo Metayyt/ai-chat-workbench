@@ -130,6 +130,9 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   assert.equal(env.injectedScripts.length, 1, 'Worker hot-injects gemini.js into open Gemini tabs on reload')
   assert.deepEqual(env.injectedScripts[0].files, ['gemini.js'])
 
+  const panelSender = {url: 'chrome-extension://acwtestextensionid/panel.html'}
+  await env.dispatch({type: 'setSettings', settings: {openMode: 'tab'}}, panelSender)
+
   const parentSender = {
     frameId: 0,
     url: 'https://gemini.google.com/app',
@@ -139,6 +142,7 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   // 1-click inline quick-ask from selection bubble (capture + launch: true)
   const cap = await env.dispatch({
     type: 'capture',
+    parentTitle: 'Quant Platform Operations',
     quote: 'epoch 43 落盘进度仍卡在锁校验',
     role: 'answer',
     anchor: 'sha256-anchor-1',
@@ -161,6 +165,7 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   assert.equal(job.autoSubmit, true)
   assert.equal(job.autoClose, true)
   assert.match(job.draft, /edinet 的 key 在哪里找？/)
+  assert.equal(job.chatTitle, '[分支·Quant Platfo] edinet 的 key 在哪里找？')
 
   // Native fork navigates branch tab to /app/child-branch and binds
   await env.chrome.tabs.update(cap.tabId, {url: 'https://gemini.google.com/app/child-branch'})
@@ -194,9 +199,7 @@ test('worker supports Side Panel embedded split mode without opening any tab or 
   globalThis.chrome = env.chrome
   await import('../extension/worker.js?case=2')
 
-  const panelSender = {url: 'chrome-extension://acwtestextensionid/panel.html'}
-  await env.dispatch({type: 'setSettings', settings: {openMode: 'embed'}}, panelSender)
-
+  // Default v0.3.0 mode is already 'embed' (even migrating legacy openMode:'tab' when settingsVersion < 3!)
   const parentSender = {frameId: 0, url: 'https://gemini.google.com/app/parent', tab: env.tabs.get(1)}
   const cap = await env.dispatch({
     type: 'capture',

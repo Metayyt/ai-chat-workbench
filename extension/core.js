@@ -1,22 +1,70 @@
 export const DEFAULT_SETTINGS = Object.freeze({
-  openMode: 'tab',
+  openMode: 'embed',
   backgroundTab: false,
   autoSubmit: true,
   autoCloseTab: true,
-  permissionPolicy: 'always'
+  permissionPolicy: 'always',
+  autoRenameBranch: true,
+  branchPrefix: '分支',
+  foldSidebarBranches: true
 })
 
 export function normalizeSettings(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
+  const prefixRaw = typeof src.branchPrefix === 'string' ? src.branchPrefix.replace(/[\[\]\r\n]/g, '').trim().slice(0, 12) : ''
   return {
-    openMode: ['tab', 'embed', 'popup'].includes(src.openMode) ? src.openMode : DEFAULT_SETTINGS.openMode,
+    openMode: ['embed', 'tab', 'popup'].includes(src.openMode) ? src.openMode : DEFAULT_SETTINGS.openMode,
     backgroundTab: typeof src.backgroundTab === 'boolean' ? src.backgroundTab : DEFAULT_SETTINGS.backgroundTab,
     autoSubmit: typeof src.autoSubmit === 'boolean' ? src.autoSubmit : DEFAULT_SETTINGS.autoSubmit,
     autoCloseTab: typeof src.autoCloseTab === 'boolean' ? src.autoCloseTab : DEFAULT_SETTINGS.autoCloseTab,
     permissionPolicy: ['always', 'once', 'off'].includes(src.permissionPolicy)
       ? src.permissionPolicy
-      : DEFAULT_SETTINGS.permissionPolicy
+      : DEFAULT_SETTINGS.permissionPolicy,
+    autoRenameBranch: typeof src.autoRenameBranch === 'boolean' ? src.autoRenameBranch : DEFAULT_SETTINGS.autoRenameBranch,
+    branchPrefix: prefixRaw || DEFAULT_SETTINGS.branchPrefix,
+    foldSidebarBranches: typeof src.foldSidebarBranches === 'boolean'
+      ? src.foldSidebarBranches
+      : DEFAULT_SETTINGS.foldSidebarBranches
   }
+}
+
+export function cleanParentTitle(raw) {
+  if (typeof raw !== 'string') return ''
+  let t = raw
+    .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
+    .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  // Strip existing branch markers so nested branches never double-prefix like [分支·[分支·X]]
+  let prev = ''
+  while (t && t !== prev) {
+    prev = t
+    t = t
+      .replace(/^⑂\s*/, '')
+      .replace(/^\[(?:分支|侧边|侧边分支|Branch)[^\]]*\]\s*/i, '')
+      .replace(/^(?:分支|侧边分支|Branch)\s*[·•:\-–—]\s*/i, '')
+      .trim()
+  }
+  if (/^(Google\s+Gemini|Gemini|New\s+chat|新对话|新對話)$/i.test(t)) return ''
+  return t.slice(0, 60)
+}
+
+export function formatBranchChatTitle(node, prefix = '分支') {
+  const tag = (typeof prefix === 'string' && prefix.trim() ? prefix.trim() : '分支').replace(/[\[\]]/g, '').slice(0, 12)
+  const parentShort = cleanParentTitle(node?.parentTitle || '').slice(0, 12)
+  const topicRaw = (node?.question || node?.title || node?.quote || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^\[(?:分支|侧边|侧边分支|Branch)[^\]]*\]\s*/i, '')
+    .trim()
+  const topic = (topicRaw || '侧边追问').slice(0, 34)
+  const head = parentShort ? `[${tag}·${parentShort}]` : `[${tag}]`
+  return `${head} ${topic}`.slice(0, 68)
+}
+
+export function isSidebarBranchTitle(rawTitle) {
+  if (typeof rawTitle !== 'string') return false
+  const t = rawTitle.replace(/\s+/g, ' ').trim()
+  return /^(?:⑂\s*)?(?:\[(?:分支|侧边|侧边分支|Branch)(?:[\]·•:\s\-]|$)|(?:分支|侧边分支|Branch)\s*[·•:])/i.test(t)
 }
 
 const FORBIDDEN_TOKENS = new Set([
@@ -89,7 +137,6 @@ export function route(raw) {
   const gem = url.origin === 'https://gemini.google.com'
   if (!gem && url.origin !== 'https://chatgpt.com') return null
   if (gem) {
-    // Notebook chats open from /notebook/{id}, then continue as /app/{chatId}.
     const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)\/?$/)
     if (notebook) {
       const prefix = notebook[1] || ''
@@ -136,11 +183,28 @@ export function branch(nodes, capture, id = crypto.randomUUID()) {
   const question = typeof capture.question === 'string' ? capture.question.trim().slice(0, 8000) : ''
   const titleBase = (question || quote).replace(/\s+/g, ' ').slice(0, 40)
   const parent = nodes.find(n => n.url === src.url)
-  return { id, parent: parent?.id || null, source: src.url, url: '', quote,
-    title: titleBase, project: parent?.project || '',
+  const parentTitle = cleanParentTitle(capture.parentTitle || parent?.parentTitle || parent?.title || '')
+  const node = {
+    id,
+    parent: parent?.id || null,
+    parentTitle,
+    source: src.url,
+    url: '',
+    quote,
+    title: titleBase,
+    chatTitle: '',
+    renamed: false,
+    project: parent?.project || '',
     role: capture.role === 'user' ? 'user' : 'answer',
-    anchor: capture.anchor || '', question, note: '', context: '',
-    status: 'draft', created: Date.now() }
+    anchor: capture.anchor || '',
+    question,
+    note: '',
+    context: '',
+    status: 'draft',
+    created: Date.now()
+  }
+  node.chatTitle = formatBranchChatTitle(node, capture.branchPrefix || '分支')
+  return node
 }
 
 export function flatten(nodes) {

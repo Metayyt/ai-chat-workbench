@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync, readdirSync} from 'node:fs'
 import {
   branch, route, pageUrl, compose, flatten, packet, markdown, validateChild,
-  normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken
+  normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken,
+  cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle
 } from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
@@ -54,16 +55,36 @@ test('requires a persistent parent and bounded selection, supports inline questi
   assert.equal(quick.title, '这个 key 在哪找？')
 })
 
-test('settings default to same-window Chrome tab, auto-submit, auto-close, and full permission auto-approve', () => {
+test('settings default to Side Panel embed view, branch prefix renaming, sidebar folding, and full permission auto-approve', () => {
   assert.deepEqual(normalizeSettings(), {
-    openMode: 'tab',
+    openMode: 'embed',
     backgroundTab: false,
     autoSubmit: true,
     autoCloseTab: true,
-    permissionPolicy: 'always'
+    permissionPolicy: 'always',
+    autoRenameBranch: true,
+    branchPrefix: '分支',
+    foldSidebarBranches: true
   })
-  assert.equal(normalizeSettings({openMode: 'embed', permissionPolicy: 'once'}).openMode, 'embed')
+  assert.equal(normalizeSettings({openMode: 'tab', permissionPolicy: 'once'}).openMode, 'tab')
   assert.equal(normalizeSettings({openMode: 'invalid', permissionPolicy: 'bad'}).openMode, DEFAULT_SETTINGS.openMode)
+})
+
+test('branch titles get clean [分支·原对话] prefix without double-stacking and sidebar matcher identifies cluttered branch rows', () => {
+  assert.equal(cleanParentTitle('分支 · 彩票尾部假设因子的拆分与重构 - Google Gemini'), '彩票尾部假设因子的拆分与重构')
+  assert.equal(cleanParentTitle('[分支·量化平台] 适合orchestrator吗？'), '适合orchestrator吗？')
+  const b1 = branch([], {
+    source: 'https://gemini.google.com/app/parent',
+    parentTitle: '量化平台架构优化与重构 - Google Gemini',
+    quote: '主线串行批处理',
+    question: '适合orchestrator吗？这个和swarm有区别吗'
+  })
+  assert.equal(b1.chatTitle, '[分支·量化平台架构优化与重构] 适合orchestrator吗？这个和swarm有区别吗')
+  assert.equal(isSidebarBranchTitle(b1.chatTitle), true)
+  assert.equal(isSidebarBranchTitle('分支 · 彩票尾部假设因子的拆分与重构'), true)
+  assert.equal(isSidebarBranchTitle('Branch · Branch Test'), true)
+  assert.equal(isSidebarBranchTitle('量化平台架构优化与重构'), false)
+  assert.equal(isSidebarBranchTitle('OWL platform'), false)
 })
 
 test('permission matcher approves 2-button, 3-button, and 4-button collapsed Gemini/Taonex cards cleanly', () => {

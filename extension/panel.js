@@ -1,4 +1,7 @@
-import {route, flatten, merge, compose, markdown, packet, normalizeSettings, DEFAULT_SETTINGS} from './core.js'
+import {
+  route, flatten, merge, compose, markdown, packet,
+  normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle
+} from './core.js'
 
 const $ = id => document.getElementById(id)
 const {local, session} = chrome.storage
@@ -6,6 +9,8 @@ const windowId = (await chrome.windows.getCurrent()).id
 const key = 'focus:' + windowId
 let nodes = [], library = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
 let activeBranchTabs = {}
+let activeTab = 'tree'
+let activeEmbedNodeId = ''
 
 const current = () => nodes.find(x => x.id === selected)
 const fields = ['title', 'question', 'context', 'note', 'project']
@@ -31,11 +36,18 @@ function on(id, callback) {
   }
 }
 
+// Keep #embedBox offscreen rather than display:none when viewing tree/settings
+// so Gemini's iframe maintains non-zero client rects for automated clicks.
 function switchTab(which) {
+  activeTab = which
+  const isChat = which === 'chat'
+  $('mainWrap').hidden = isChat
+  $('embedBox').classList.toggle('offscreen', !isChat)
   $('tree').hidden = which !== 'tree'
   $('lib').hidden = which !== 'lib'
   $('settingsPane').hidden = which !== 'set'
   $('treeTab').ariaPressed = String(which === 'tree')
+  $('chatTab').ariaPressed = String(isChat)
   $('libTab').ariaPressed = String(which === 'lib')
   $('setTab').ariaPressed = String(which === 'set')
 }
@@ -53,9 +65,16 @@ function nodeBadgeText(n) {
   return '草稿'
 }
 
+function updateChatNamePreview(n) {
+  if (!n) return
+  const preview = formatBranchChatTitle(n, settings.branchPrefix)
+  $('chatNamePreview').hidden = !settings.autoRenameBranch
+  $('chatNamePreview').textContent = '会话名标识：' + preview
+}
+
 function renderSettingsUI() {
-  const modeNames = {tab: 'Chrome 分页', embed: '侧栏分屏', popup: '独立侧窗'}
-  $('modeBadge').textContent = modeNames[settings.openMode] || 'Chrome 分页'
+  const modeNames = {embed: '侧边页面', tab: 'Chrome 分页', popup: '独立侧窗'}
+  $('modeBadge').textContent = modeNames[settings.openMode] || '侧边页面'
   const permNames = {
     always: '⚡ 全权限自动放行',
     once: '⚡ 单次自动放行',
@@ -69,26 +88,42 @@ function renderSettingsUI() {
   $('backgroundTab').checked = Boolean(settings.backgroundTab)
   $('autoSubmit').checked = Boolean(settings.autoSubmit)
   $('autoCloseTab').checked = Boolean(settings.autoCloseTab)
+  $('autoRenameBranch').checked = Boolean(settings.autoRenameBranch)
+  if (document.activeElement !== $('branchPrefix')) $('branchPrefix').value = settings.branchPrefix || '分支'
+  $('foldSidebarBranches').checked = Boolean(settings.foldSidebarBranches)
   $('permissionPolicy').value = settings.permissionPolicy
 
-  const targetLabel = settings.openMode === 'embed' ? '侧栏分屏' : settings.openMode === 'popup' ? '侧窗' : 'Chrome 分页'
+  const targetLabel = settings.openMode === 'embed' ? '右侧边栏' : settings.openMode === 'popup' ? '侧窗' : 'Chrome 分页'
   $('native').textContent = settings.autoSubmit
-    ? `在${targetLabel}创建分支并自动回答 ↗`
-    : `在${targetLabel}创建 Gemini 原生分支 ↗`
-  if (current()) status(current())
+    ? `在${targetLabel}创建分支并自动回答`
+    : `在${targetLabel}创建 Gemini 原生分支`
+  if (current()) {
+    updateChatNamePreview(current())
+    status(current())
+  }
 }
 
-function showEmbed(url, nodeId = '') {
+function showEmbed(url, nodeId = '', focusView = true) {
   if (!url) return
-  const n = nodes.find(x => x.id === nodeId) || current()
-  $('embedTitle').textContent = '侧栏分支 · ' + (n?.title || 'Gemini')
+  activeEmbedNodeId = nodeId || selected || ''
+  const n = nodes.find(x => x.id === activeEmbedNodeId) || current()
+  const label = n ? formatBranchChatTitle(n, settings.branchPrefix) : 'Gemini 侧边对话'
+  $('embedTitle').textContent = label
+  $('embedEmpty').hidden = true
+  $('embedFrame').hidden = false
+  $('liveDot').hidden = false
   if ($('embedFrame').src !== url) $('embedFrame').src = url
-  $('embedBox').hidden = false
+  if (focusView) switchTab('chat')
 }
 
 function hideEmbed() {
-  $('embedBox').hidden = true
+  activeEmbedNodeId = ''
   $('embedFrame').src = 'about:blank'
+  $('embedFrame').hidden = true
+  $('embedEmpty').hidden = false
+  $('embedTitle').textContent = '当前尚无活动侧边对话'
+  $('liveDot').hidden = true
+  if (activeTab === 'chat') switchTab('tree')
   send('closeEmbed').catch(() => {})
 }
 
@@ -111,7 +146,7 @@ function list() {
   $('export').hidden = !nodes.length
   const q = $('search').value.toLowerCase().trim()
   for (const {item: n, depth} of flatten(nodes)) {
-    if (![n.quote, ...fields.map(f => n[f])].join(' ').toLowerCase().includes(q)) continue
+    if (![n.quote, n.chatTitle, ...fields.map(f => n[f])].join(' ').toLowerCase().includes(q)) continue
     const b = element('button', '')
     b.style.paddingLeft = (10 + Math.min(depth, 6) * 14) + 'px'
     b.setAttribute('aria-current', n.id === selected)
@@ -127,8 +162,8 @@ function status(n) {
   $('launch').hidden = !!n.url
   $('native').hidden = !n.anchor || n.role !== 'answer'
   $('resumeBar').hidden = !n.url
-  const targetLabel = settings.openMode === 'embed' ? '（侧栏分屏）' : settings.openMode === 'tab' ? '（Chrome 分页）' : ''
-  $('resume').textContent = '恢复 ' + (route(n.url)?.site || '') + ' 分支' + targetLabel + ' ↗'
+  const targetLabel = settings.openMode === 'embed' ? '在侧边页面打开分支' : '恢复 ' + (route(n.url)?.site || '') + ' 分支 ↗'
+  $('resume').textContent = targetLabel
   $('liveTabActions').hidden = !activeBranchTabs[n.id]
   $('materialsTitle').textContent = '补充资料' + (n.context ? ' · ' + n.context.length + ' 字符' : '')
 }
@@ -147,8 +182,9 @@ function select(id) {
   $('site').textContent = route(n.source).site + ' / ' + (n.role === 'answer' ? '回答' : '提问')
   $('quote').textContent = n.quote
   $('url').value = ''
-  $('saved').textContent = n.status === 'answering' ? '正在等待回答…' : '已保存'
+  $('saved').textContent = n.status === 'answering' ? '侧边回答中…' : '已保存'
   $('materials').open = !!n.context
+  updateChatNamePreview(n)
   status(n)
   $('list').querySelector('[aria-current=true]')?.scrollIntoView({block: 'nearest'})
 }
@@ -160,6 +196,7 @@ async function save(f) {
   $('saved').textContent = '保存中'
   try {
     await send('save', {fields: {[f]: value}})
+    if (current()) updateChatNamePreview(current())
     if (rev === revision) $('saved').textContent = '已保存'
   } catch (e) {
     $('saved').textContent = '保存失败'
@@ -209,9 +246,16 @@ async function updateSetting(patch) {
 }
 
 on('treeTab', () => switchTab('tree'))
+on('chatTab', () => switchTab('chat'))
 on('libTab', () => switchTab('lib'))
 on('setTab', () => switchTab('set'))
-$('modeBadge').onclick = () => switchTab('set')
+on('backTree', () => switchTab('tree'))
+
+$('modeBadge').onclick = async () => {
+  const nextMode = settings.openMode === 'embed' ? 'tab' : 'embed'
+  await updateSetting({openMode: nextMode})
+  toast(nextMode === 'embed' ? '已切换为：直接在右侧边栏页面回答' : '已切换为：在 Chrome 新标签页回答')
+}
 $('permBadge').onclick = async () => {
   const nextPolicy = settings.permissionPolicy === 'off' ? 'always' : 'off'
   await updateSetting({permissionPolicy: nextPolicy})
@@ -222,13 +266,16 @@ $('openMode').onchange = () => updateSetting({openMode: $('openMode').value})
 $('backgroundTab').onchange = () => updateSetting({backgroundTab: $('backgroundTab').checked})
 $('autoSubmit').onchange = () => updateSetting({autoSubmit: $('autoSubmit').checked})
 $('autoCloseTab').onchange = () => updateSetting({autoCloseTab: $('autoCloseTab').checked})
+$('autoRenameBranch').onchange = () => updateSetting({autoRenameBranch: $('autoRenameBranch').checked})
+$('branchPrefix').oninput = () => updateSetting({branchPrefix: $('branchPrefix').value})
+$('foldSidebarBranches').onchange = () => updateSetting({foldSidebarBranches: $('foldSidebarBranches').checked})
 $('permissionPolicy').onchange = () => updateSetting({permissionPolicy: $('permissionPolicy').value})
 
 on('closeEmbed', () => hideEmbed())
 on('popOutTab', async () => {
-  const n = current()
+  const n = nodes.find(x => x.id === activeEmbedNodeId) || current()
   hideEmbed()
-  if (n?.url) await send('open', {mode: 'resume', forceTab: true})
+  if (n?.url) await send('open', {id: n.id, mode: 'resume', forceTab: true})
 })
 
 on('new', () => { $('invalid').textContent = ''; $('manual').showModal() })
@@ -246,7 +293,7 @@ on('create', async () => {
 for (const mode of ['native', 'fresh', 'resume', 'parent']) {
   on(mode, async () => {
     const res = await send('open', {mode})
-    if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected)
+    if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected, true)
   })
 }
 
@@ -302,13 +349,21 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       const id = changes[key].newValue
       nodes = (await local.get('nodes')).nodes || []
       $('search').value = ''
-      switchTab('tree')
       select(id)
     }
     if (changes.embedView?.newValue?.url) {
-      showEmbed(changes.embedView.newValue.url, changes.embedView.newValue.nodeId)
+      const ev = changes.embedView.newValue
+      // Do not reload iframe if it already navigated in-place to the newly bound child URL!
+      const alreadyRunningSameNode = !ev.forceReload && activeEmbedNodeId && activeEmbedNodeId === ev.nodeId && !$('embedFrame').hidden
+      if (!alreadyRunningSameNode) {
+        showEmbed(ev.url, ev.nodeId, true)
+      } else {
+        const n = nodes.find(x => x.id === ev.nodeId) || current()
+        if (n) $('embedTitle').textContent = formatBranchChatTitle(n, settings.branchPrefix)
+        if (activeTab !== 'chat') switchTab('chat')
+      }
     } else if (changes.embedView && !changes.embedView.newValue) {
-      $('embedBox').hidden = true
+      $('liveDot').hidden = true
     }
     if (Object.keys(changes).some(k => k.startsWith('branchTab:'))) {
       await refreshTrackedTabs()
@@ -320,9 +375,14 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       if (!current()) select(nodes[0]?.id)
       else {
         if (document.activeElement !== $('note')) $('note').value = current().note || ''
-        $('saved').textContent = current().status === 'answering' ? '正在等待回答…' : '已保存'
+        $('saved').textContent = current().status === 'answering' ? '侧边回答中…' : '已保存'
+        updateChatNamePreview(current())
         list()
         status(current())
+      }
+      if (activeEmbedNodeId) {
+        const en = nodes.find(x => x.id === activeEmbedNodeId)
+        if (en) $('embedTitle').textContent = formatBranchChatTitle(en, settings.branchPrefix)
       }
     }
     if (changes.library) {
@@ -340,14 +400,15 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   }
 })
 
-const initData = await local.get(['nodes', 'library', 'settings', 'stats'])
+const started = await send('getSettings')
+settings = normalizeSettings(started?.settings)
+stats = started?.stats || {approvedCount: 0}
+const initData = await local.get(['nodes', 'library'])
 nodes = initData.nodes || []
 library = initData.library || []
-settings = normalizeSettings(initData.settings)
-stats = initData.stats || {approvedCount: 0}
 await refreshTrackedTabs()
 renderSettingsUI()
 select((await session.get(key))[key])
 const initialEmbed = (await session.get('embedView')).embedView
-if (initialEmbed?.url && settings.openMode === 'embed') showEmbed(initialEmbed.url, initialEmbed.nodeId)
+if (initialEmbed?.url && settings.openMode === 'embed') showEmbed(initialEmbed.url, initialEmbed.nodeId, true)
 renderLibrary()

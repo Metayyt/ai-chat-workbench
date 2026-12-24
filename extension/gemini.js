@@ -5,6 +5,9 @@
     document.documentElement.dataset.acwInstance = INSTANCE_ID
   }
 
+  let isEmbeddedFrame = false
+  try { isEmbeddedFrame = window.top !== window } catch { isEmbeddedFrame = true }
+
   const ANSWER_SEL = 'model-response, response-container, [data-test-id="model-response"]'
   const QUESTION_SEL = 'user-query, [data-test-id="user-query"]'
   const EXCLUDE_APPROVAL_ZONE = 'bard-sidenav, conversations-list, nav, header, rich-textarea, [role="navigation"], [role="menu"], [role="listbox"]'
@@ -33,12 +36,20 @@
   const isChat = () => /^\/(u\/\d+\/)?app\/[\w-]+\/?$/.test(location.pathname)
 
   let settings = {
-    openMode: 'tab',
+    openMode: 'embed',
     backgroundTab: false,
     autoSubmit: true,
     autoCloseTab: true,
-    permissionPolicy: 'always'
+    permissionPolicy: 'always',
+    autoRenameBranch: true,
+    branchPrefix: '分支',
+    foldSidebarBranches: true
   }
+  let trackedBranches = new Map() // chatId -> {id, url, chatId, chatTitle, renamed, status}
+  let sidebarExpandedManual = false
+  let renameBusy = false
+  const renameAttemptedIds = new Set()
+
   let lastApprovalAt = 0
   let bubble = null
   let bubbleFocused = false
@@ -46,7 +57,6 @@
   const clickedButtons = new WeakMap()
   const pendingVerify = new WeakSet()
 
-  // Remove orphaned floating bars left behind by v0.1.0 or prior reloaded instances.
   function purgeStaleSurfaces() {
     const rootEl = document.documentElement
     if (!rootEl?.children) return
@@ -58,6 +68,10 @@
       if (looksLikeWorkbenchBar && owner !== INSTANCE_ID) {
         el.remove()
       }
+    }
+    const staleToggle = document.getElementById?.('acw-sidebar-fold-bar')
+    if (staleToggle && staleToggle.getAttribute('data-acw-owner') !== INSTANCE_ID) {
+      staleToggle.remove()
     }
   }
 
@@ -121,6 +135,261 @@
     }
     if (result?.error) throw Error(result.error)
     return result?.value
+  }
+
+  function extractChatIdFromHref(href) {
+    if (typeof href !== 'string') return ''
+    const m = href.match(/\/app\/([\w-]+)(?:\/|\?|#|$)/)
+    return m ? m[1] : ''
+  }
+
+  function isSidebarBranchTitle(rawTitle) {
+    if (typeof rawTitle !== 'string') return false
+    const t = normalize(rawTitle)
+    return /^(?:⑂\s*)?(?:\[(?:分支|侧边|侧边分支|Branch)(?:[\]·•:\s\-]|$)|(?:分支|侧边分支|Branch)\s*[·•:])/i.test(t)
+  }
+
+  function getCurrentChatTitle() {
+    const currentId = extractChatIdFromHref(location.pathname)
+    if (currentId) {
+      const links = [...document.querySelectorAll('bard-sidenav a[href*="/app/"], conversations-list a[href*="/app/"]')]
+      const hit = links.find(a => extractChatIdFromHref(a.getAttribute('href') || '') === currentId)
+      if (hit) {
+        const titleNode = hit.querySelector('[data-test-id="conversation-title"], .title-text') || hit
+        const txt = normalize(titleNode.innerText || titleNode.textContent || hit.getAttribute('aria-label') || '')
+        if (txt) return txt
+      }
+    }
+    const headerTitle = document.querySelector('[data-test-id="conversation-title-button"], top-bar-actions .conversation-title, .conversation-title-text')
+    if (headerTitle) {
+      const txt = normalize(headerTitle.innerText || headerTitle.textContent || '')
+      if (txt) return txt
+    }
+    const docTitle = normalize(document.title || '')
+      .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
+      .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
+    if (docTitle && !/^(Google\s+Gemini|Gemini)$/i.test(docTitle)) return docTitle
+    return ''
+  }
+
+  function setTrackedBranches(list = []) {
+    const map = new Map()
+    for (const item of (Array.isArray(list) ? list : [])) {
+      const cid = item.chatId || extractChatIdFromHref(item.url || '')
+      if (cid) map.set(cid, item)
+    }
+    trackedBranches = map
+  }
+
+  // Official Gemini conversation title renamer: adds `[分支·原对话] 问题` prefix
+  // so branched side questions never mix unmarked with main standalone conversations.
+  async function tryOfficialRename(targetChatId, desiredTitle, nodeId = '') {
+    if (!settings.autoRenameBranch || !desiredTitle || !targetChatId || renameBusy) return false
+    if (renameAttemptedIds.has(targetChatId)) return false
+    // Never interrupt active user typing or open menus/dialogs
+    const active = document.activeElement
+    if (active && active.closest?.('rich-textarea, input, textarea, [contenteditable="true"]')) return false
+    if (document.querySelector('[role="menu"], [role="dialog"], mat-dialog-container')) return false
+
+    // Locate conversation row in left sidebar matching targetChatId, or top-bar menu if current chat
+    const links = [...document.querySelectorAll('bard-sidenav a[href*="/app/"], conversations-list a[href*="/app/"]')]
+    const link = links.find(a => extractChatIdFromHref(a.getAttribute('href') || '') === targetChatId)
+    const titleEl = link ? (link.querySelector('[data-test-id="conversation-title"], .title-text') || link) : null
+    if (link && titleEl) {
+      const isLocalPreview = titleEl.getAttribute?.('data-acw-local-preview') === '1'
+      const existingTxt = normalize(titleEl.textContent || '')
+      if (!isLocalPreview && existingTxt === desiredTitle) {
+        renameAttemptedIds.add(targetChatId)
+        if (nodeId) request('markRenamed', {id: nodeId, url: location.href}).catch(() => {})
+        return true
+      }
+    }
+
+    const row = link?.closest('gem-nav-list-item, [data-test-id="conversation"]') || link?.parentElement
+    let temporarilyUnhidden = false
+    if (row && row.style?.display === 'none') {
+      row.style.display = ''
+      temporarilyUnhidden = true
+    }
+
+    let menuTrigger = null
+    if (row) {
+      try {
+        row.dispatchEvent(new Event('mouseenter', {bubbles: true}))
+        row.dispatchEvent(new Event('mouseover', {bubbles: true}))
+      } catch {}
+      menuTrigger = row.querySelector('[data-test-id="actions-menu-button"], [data-test-id="conversation-actions-menu-icon-button"], button[aria-haspopup="menu"]') ||
+        row.parentElement?.querySelector('[data-test-id="actions-menu-button"], [data-test-id="conversation-actions-menu-icon-button"]')
+    }
+    if (!menuTrigger && extractChatIdFromHref(location.pathname) === targetChatId) {
+      menuTrigger = document.querySelector(
+        'top-bar-actions [data-test-id="actions-menu-button"], top-bar-actions [data-test-id="conversation-actions-menu-icon-button"], top-bar-actions button[aria-haspopup="menu"]'
+      )
+    }
+    if (!menuTrigger || !isVisible(menuTrigger)) {
+      if (temporarilyUnhidden && row) row.style.display = 'none'
+      return false
+    }
+
+    renameBusy = true
+    renameAttemptedIds.add(targetChatId)
+    try {
+      menuTrigger.click()
+      const renameItem = await wait(() => {
+        const items = [...document.querySelectorAll('[data-test-id="rename-button"], [role="menuitem"], gem-menu-item, button.mat-mdc-menu-item')]
+          .filter(el => isVisible(el))
+        return items.find(el => {
+          const txt = normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '')
+          if (/delete|remove|删除|刪除|置顶|pin/i.test(txt)) return false
+          if (el.matches?.('[data-test-id="rename-button"]')) return true
+          if (/^(rename|rename chat|重命名|重新命名|修改名称)$/i.test(txt)) return true
+          return Boolean(el.querySelector?.('mat-icon[fonticon="edit"], mat-icon[data-mat-icon-name="edit"], mat-icon[fonticon="drive_file_rename_outline"]')) &&
+            /rename|重命名|重新命名/i.test(txt)
+        }) || null
+      }, 1400).catch(() => null)
+
+      if (!renameItem) {
+        document.querySelector('.cdk-overlay-backdrop')?.click?.()
+        document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))
+        return false
+      }
+
+      ;(renameItem.querySelector?.('button') || renameItem).click()
+
+      const input = await wait(() => {
+        const candidates = [
+          ...document.querySelectorAll('mat-dialog-container input, [role="dialog"] input, bard-sidenav input, conversations-list input, input[aria-label*="Rename" i], input[aria-label*="重命名"]')
+        ].filter(el => isVisible(el) && !el.disabled && el.type !== 'search')
+        return candidates[0] || null
+      }, 1500).catch(() => null)
+
+      if (!input) return false
+
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set
+      if (setter) setter.call(input, desiredTitle)
+      else input.value = desiredTitle
+      input.dispatchEvent(new InputEvent('input', {bubbles: true, data: desiredTitle}))
+      input.dispatchEvent(new Event('change', {bubbles: true}))
+
+      await pause(80)
+      const dialog = input.closest('mat-dialog-container, [role="dialog"]')
+      const saveBtn = dialog
+        ? [...dialog.querySelectorAll('[data-test-id="save-button"], [data-test-id="confirm-button"], button')].find(b => {
+            if (!isVisible(b) || isDisabled(b)) return false
+            const t = normalize(b.innerText || b.textContent || b.getAttribute('aria-label') || '')
+            if (/cancel|close|delete|取消|关闭|删除/i.test(t)) return false
+            return b.matches?.('[data-test-id="save-button"], [data-test-id="confirm-button"]') ||
+              /^(rename|save|ok|confirm|重命名|重新命名|保存|确定|確認)$/i.test(t)
+          })
+        : null
+
+      if (saveBtn) {
+        saveBtn.click()
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}))
+      }
+      titleEl?.removeAttribute?.('data-acw-local-preview')
+      const cached = trackedBranches.get(targetChatId)
+      if (cached) cached.renamed = true
+      if (nodeId) request('markRenamed', {id: nodeId, url: location.href}).catch(() => {})
+      return true
+    } catch {
+      return false
+    } finally {
+      renameBusy = false
+      if (temporarilyUnhidden) organizeGeminiSidebar()
+    }
+  }
+
+  // Left-sidebar organizer: labels branch rows with `[分支·原对话] 问题` and folds inactive
+  // side-branch rows under a single clean collapsible pill so main chats stay uncluttered.
+  function organizeGeminiSidebar() {
+    if (isEmbeddedFrame || !isAlive()) return
+    const listRoot = document.querySelector('conversations-list, [data-test-id="all-conversations"]')
+    if (!listRoot) return
+
+    const currentChatId = extractChatIdFromHref(location.pathname)
+    const links = [...listRoot.querySelectorAll('a[href*="/app/"]')]
+    const branchRows = []
+
+    for (const link of links) {
+      const cid = extractChatIdFromHref(link.getAttribute('href') || '')
+      if (!cid) continue
+      const row = link.closest('gem-nav-list-item, [data-test-id="conversation"]') || link.parentElement
+      if (!row) continue
+      const titleEl = link.querySelector('[data-test-id="conversation-title"], .title-text')
+      const rawText = normalize((titleEl || link).textContent || '')
+      const meta = trackedBranches.get(cid)
+      const isBranch = Boolean(meta) || isSidebarBranchTitle(rawText)
+
+      if (!isBranch) {
+        if (row.getAttribute('data-acw-branch') === '1') {
+          row.removeAttribute('data-acw-branch')
+          row.style.display = ''
+          row.style.borderLeft = ''
+          row.style.marginLeft = ''
+        }
+        continue
+      }
+
+      row.setAttribute('data-acw-branch', '1')
+      // Update display label immediately if Gemini still shows generic "分支 · Parent"
+      if (meta?.chatTitle && titleEl && rawText !== meta.chatTitle && (/^(分支|Branch)\s*[·•:]/i.test(rawText) || !isSidebarBranchTitle(rawText))) {
+        titleEl.textContent = meta.chatTitle
+        titleEl.setAttribute('data-acw-local-preview', '1')
+      }
+      branchRows.push({row, cid, meta})
+
+      // Trigger background official server-side rename once finished
+      if (meta && !meta.renamed && meta.status === 'done' && settings.autoRenameBranch && !renameBusy) {
+        setTimeout(() => { tryOfficialRename(cid, meta.chatTitle, meta.id) }, 250)
+      }
+    }
+
+    let foldBar = document.getElementById('acw-sidebar-fold-bar')
+    if (!branchRows.length || !settings.foldSidebarBranches) {
+      foldBar?.remove()
+      for (const {row} of branchRows) {
+        row.style.display = ''
+        row.style.borderLeft = '2px solid #5d9841'
+        row.style.marginLeft = '6px'
+      }
+      return
+    }
+
+    if (!foldBar) {
+      foldBar = document.createElement('button')
+      foldBar.id = 'acw-sidebar-fold-bar'
+      foldBar.type = 'button'
+      foldBar.setAttribute('data-acw-owner', INSTANCE_ID)
+      foldBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;width:calc(100% - 16px);margin:4px 8px 6px;padding:6px 11px;border-radius:999px;border:1px solid #88aa6c55;background:#eaf4d744;color:inherit;font:600 12px/1.4 system-ui,sans-serif;cursor:pointer;text-align:left'
+      foldBar.onclick = e => {
+        e.preventDefault()
+        e.stopPropagation()
+        sidebarExpandedManual = !sidebarExpandedManual
+        organizeGeminiSidebar()
+      }
+      listRoot.insertBefore(foldBar, listRoot.firstChild || null)
+    }
+
+    const collapsed = !sidebarExpandedManual
+    let hiddenCount = 0
+    for (const {row, cid} of branchRows) {
+      const isCurrent = cid === currentChatId
+      row.style.borderLeft = '2px solid #5d9841'
+      row.style.marginLeft = '6px'
+      if (collapsed && !isCurrent) {
+        row.style.display = 'none'
+        hiddenCount++
+      } else {
+        row.style.display = ''
+      }
+    }
+
+    const labelText = collapsed
+      ? `⑂ 已折叠收纳 ${hiddenCount || branchRows.length} 条侧边分支 · 点击展开`
+      : `⑂ 侧边分支 (${branchRows.length}) · 点击折叠收起`
+    if (foldBar.textContent !== labelText) foldBar.textContent = labelText
   }
 
   function cleanToken(raw) {
@@ -221,6 +490,7 @@
   function scanAndApprove() {
     if (!isAlive()) return
     purgeStaleSurfaces()
+    organizeGeminiSidebar()
     if (settings.permissionPolicy === 'off') return
     const now = Date.now()
     for (const hit of collectApprovalCandidates()) {
@@ -248,17 +518,20 @@
     }
   }
 
-  request('getSettings').then(res => {
-    if (res?.settings) settings = {...settings, ...res.settings}
-    scanAndApprove()
-  }).catch(() => {})
+  function refreshRuntimeState() {
+    request('getSettings').then(res => {
+      if (res?.settings) settings = {...settings, ...res.settings}
+      if (res?.branches) setTrackedBranches(res.branches)
+      scanAndApprove()
+    }).catch(() => {})
+  }
+  refreshRuntimeState()
 
   if (chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (!isAlive()) return
-      if (area === 'local' && changes.settings?.newValue) {
-        settings = {...settings, ...changes.settings.newValue}
-        scanAndApprove()
+      if (area === 'local' && (changes.settings || changes.nodes)) {
+        refreshRuntimeState()
       }
     })
   }
@@ -267,16 +540,16 @@
   approvalObserver = new MutationObserver(() => {
     if (!isAlive()) return
     purgeStaleSurfaces()
-    if (settings.permissionPolicy === 'off' || approvalTimer) return
+    if (approvalTimer) return
     approvalTimer = setTimeout(() => {
       approvalTimer = null
       scanAndApprove()
-    }, 110)
+    }, 120)
   })
   if (document.documentElement) {
     approvalObserver.observe(document.documentElement, {childList: true, subtree: true, attributes: true})
   }
-  approvalInterval = setInterval(scanAndApprove, 900)
+  approvalInterval = setInterval(scanAndApprove, 950)
 
   function surface() {
     purgeStaleSurfaces()
@@ -334,8 +607,6 @@
     return {host, show}
   }
 
-  // Always prefer the outer <model-response> wrapper so footer action toolbars
-  // outside <response-container> remain inside `turn`.
   function resolveOuterTurn(el) {
     if (!el) return null
     return el.closest('model-response, [data-test-id="model-response"]') ||
@@ -377,18 +648,21 @@
     if (!quote) return
     const role = turn.matches(QUESTION_SEL) ? 'user' : 'answer'
     const source = location.pathname
+    const parentTitle = getCurrentChatTitle()
     const rect = range.getBoundingClientRect()
     const {show, host} = surface()
     bubble = host
     host.style.left = Math.max(8, Math.min(innerWidth - 440, rect.left)) + 'px'
-    // Prefer positioning cleanly above selection (or clear Gemini Neon's native "Ask Gemini" pill below)
     host.style.top = (rect.top > 68 ? rect.top - 58 : Math.min(innerHeight - 68, rect.bottom + 48)) + 'px'
     const signature = fingerprint(turn)
 
     const input = document.createElement('input')
     input.type = 'text'
     input.maxLength = 8000
-    input.placeholder = role === 'answer' ? '输入追问，回车直接在新分页分支回答…' : '输入补充追问（可选）…'
+    const inSidebar = settings.openMode === 'embed'
+    input.placeholder = role === 'answer'
+      ? (inSidebar ? '输入侧边问题，回车直接在右侧栏回答…' : '输入追问，回车直接在新分页分支回答…')
+      : '输入补充追问（可选）…'
     input.onfocus = () => { bubbleFocused = true }
     input.onblur = () => { bubbleFocused = false }
 
@@ -396,9 +670,9 @@
       const anchor = await signature
       if (location.pathname !== source) throw Error('会话已变化，请重新选择')
       const question = input.value.trim()
-      await request('capture', {quote, role, anchor, question, launch})
-      show(launch ? '已创建分支并开始回答' : '已存入工作台侧栏')
-      setTimeout(() => host.remove(), 1600)
+      await request('capture', {quote, role, anchor, question, parentTitle, launch})
+      show(launch ? (inSidebar ? '已在右侧边栏启动分支回答' : '已创建分支并开始回答') : '已存入工作台侧栏')
+      setTimeout(() => host.remove(), 1400)
     }
 
     input.onkeydown = e => {
@@ -412,7 +686,7 @@
     }
 
     show('', {
-      '⑂ 分支回答': () => submitCapture(true),
+      [inSidebar ? '⑂ 侧边回答' : '⑂ 分支回答']: () => submitCapture(true),
       '仅存侧栏': {run: () => submitCapture(false), alt: true}
     }, input)
   }
@@ -549,7 +823,7 @@
   }
 
   async function fork(job, show) {
-    show('正在定位原回答并创建 Chrome 分页分支…')
+    show(job.isEmbed ? '正在侧边页面定位原回答并创建分支…' : '正在定位原回答并创建分支…')
     const turn = await wait(async () => {
       const turns = getAnswerTurns()
       const matches = []
@@ -570,7 +844,7 @@
     more.click()
     const item = await wait(() => findBranchMenuItem(), 4000)
     if (path() !== job.source) throw Error('原会话已变化。')
-    show('正在创建原生分支…')
+    show('正在创建侧边分支…')
     const command = item.querySelector?.('button') || item
     command.click()
     await wait(() => isChat() && path() !== job.source && (document.querySelector('branch-info') || path() !== job.source), 25000)
@@ -609,7 +883,7 @@
           alt: true
         }
       }
-      actions['立即采纳并关闭'] = {
+      actions[job.isEmbed ? '同步当前内容' : '立即采纳并关闭'] = {
         run: async () => {
           await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
           host.remove()
@@ -619,11 +893,16 @@
       show(text, actions)
     }
 
-    renderWaiting(
-      job.autoClose && !job.isEmbed
-        ? '⚡ 已自动发送 · 回答完成后将自动保存结论并关闭此分页…'
-        : '⚡ 已自动发送 · 正在同步回答到工作台…'
-    )
+    if (job.isEmbed) {
+      // In Side Panel embedded view, keep top banner compact & auto-fade once answer arrives
+      renderWaiting('⚡ 已发送侧边问题 · 正在生成并同步结论…')
+    } else {
+      renderWaiting(
+        job.autoClose
+          ? '⚡ 已自动发送 · 回答完成后将自动保存结论并关闭此分页…'
+          : '⚡ 已自动发送 · 正在同步回答到工作台…'
+      )
+    }
 
     let bound = job.mode !== 'fresh'
     const bindIfReady = async () => {
@@ -667,15 +946,28 @@
       if (!stableSince) stableSince = Date.now()
       if (Date.now() - stableSince >= 1600) {
         await bindIfReady()
+        let renamed = false
+        if (job.autoRename && job.chatTitle) {
+          const cid = extractChatIdFromHref(location.pathname)
+          if (cid && (!job.autoClose || keepOpen || job.isEmbed)) {
+            renamed = await tryOfficialRename(cid, job.chatTitle, job.id)
+          }
+        }
         await request('complete', {
           id: job.id,
           url: location.href,
           answer: currentText,
+          renamed,
           closeTab: !keepOpen && !job.isEmbed
         })
-        if (keepOpen || job.isEmbed) {
+        if (job.isEmbed) {
+          show('✓ 回答已同步到对话树结论，可继续在此侧边页追问。', {
+            '收起提示': {run: () => host.remove(), alt: true}
+          })
+          setTimeout(() => host.remove(), 2600)
+        } else if (keepOpen) {
           show('✓ 回答已自动保存到工作台结论。', {
-            ...(!job.isEmbed ? {'关闭此分页': () => request('cancel', {closeTab: true})} : {}),
+            '关闭此分页': () => request('cancel', {closeTab: true}),
             '收起': {run: () => host.remove(), alt: true}
           })
         }
@@ -684,7 +976,7 @@
     }
     if (!isAlive()) return true
     show('等待回答超时，可继续查看或手动采纳结论。', {
-      '采纳并关闭分页': () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
+      [job.isEmbed ? '同步结论' : '采纳并关闭分页']: () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
       '收起': {run: () => host.remove(), alt: true}
     })
     return true
@@ -731,10 +1023,10 @@
       if (ok && autoSend) {
         const btn = await wait(() => findSendButton(), 2000).catch(() => null)
         btn?.click()
-        render('已填入并发送，回答完成后可一键采纳关闭。', false)
+        render('已填入并发送，回答完成后可一键采纳。', false)
         return
       }
-      render(ok ? '请核对后发送，或点击一键采纳关闭。' : '请复制并手动粘贴。', false)
+      render(ok ? '请核对后发送。' : '请复制并手动粘贴。', false)
     }
 
     function render(label, allowFill = true) {
@@ -750,14 +1042,14 @@
             render('分支已关联。', false)
           }
         } : {}),
-        '采纳回答并关闭': async () => {
+        [job.isEmbed ? '同步最新回答' : '采纳回答并关闭']: async () => {
           await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
           host.remove()
         },
         '收起': {run: close, alt: true}
       })
     }
-    render(native ? '已关联原生分支。' : '新会话 · 发送后将关联。')
+    render(native ? '已关联侧边分支。' : '新会话 · 发送后将关联。')
   }
 
   chrome.runtime.onMessage.addListener((m, _sender, reply) => {

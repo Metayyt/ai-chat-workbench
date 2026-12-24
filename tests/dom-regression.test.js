@@ -65,6 +65,20 @@ class MiniNode {
     if (k === 'class' && this.className) return this.className
     return this.attributes.has(k) ? this.attributes.get(k) : null
   }
+  get firstChild() { return this.children[0] || null }
+  insertBefore(node, refNode) {
+    const child = typeof node === 'string' ? this.ownerDocument.createTextNode(node) : node
+    if (child.parentElement) child.remove()
+    child.parentElement = this
+    const idx = refNode ? this.children.indexOf(refNode) : -1
+    if (idx >= 0) this.children.splice(idx, 0, child)
+    else this.children.push(child)
+    this.ownerDocument?._notifyMutation()
+    return child
+  }
+  prepend(...nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) this.insertBefore(nodes[i], this.firstChild)
+  }
   append(...nodes) {
     for (const n of nodes) {
       const child = typeof n === 'string' ? this.ownerDocument.createTextNode(n) : n
@@ -175,7 +189,8 @@ function matchSimple(el, part) {
   for (const [, id] of rest.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
     if (el.id !== id) return false
   }
-  for (const [, attr, op, rawVal, ci] of rest.matchAll(/\[([a-zA-Z0-9_-]+)(?:(\*=|=)"?([^"\]]+?)"?(?:\s+([iI]))?)?\]/g)) {
+  for (const [, attr, op, quotedVal, bareVal, ci] of rest.matchAll(/\[([a-zA-Z0-9_-]+)(?:(\*=|=)(?:"([^"]*)"|([^"\s\]]+))(?:\s+([iI]))?)?\]/g)) {
+    const rawVal = quotedVal ?? bareVal ?? ""
     const actual = el.getAttribute(attr)
     if (actual === null) return false
     if (!op) continue
@@ -350,8 +365,10 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
   const hashBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(quoteText)))
   const anchor = Array.from(hashBytes).join('-')
 
-  // Trigger capture + launch from parent tab (same as hitting Enter in quick-ask floating bar!)
+  // Set openMode:'tab' to verify tab auto-close, while also testing official rename & left-sidebar folding
+  await new Promise(r => workerListener({type: 'setSettings', settings: {openMode: 'tab'}}, {url: 'chrome-extension://acwe2e/panel.html'}, r))
   const capRes = await sendFromTab(1, {
+    parentTitle: '量化平台架构优化与重构',
     type: 'capture',
     quote: quoteText,
     role: 'answer',
@@ -558,7 +575,119 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
       clearInterval
     })
-    assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
+        assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
+
+    // Verify Gemini left-sidebar branch folding + official conversation rename on main tab!
+    const mainPage = createMiniDocument('https://gemini.google.com/app/parent')
+    const convList = mainPage.doc.createElement('conversations-list')
+    convList.setAttribute('data-test-id', 'all-conversations')
+
+    let officialRenamedTo = ''
+    function addRow(chatId, label, withRenameMenu = false) {
+      const item = mainPage.doc.createElement('gem-nav-list-item')
+      item.setAttribute('data-test-id', 'conversation')
+      const a = mainPage.doc.createElement('a')
+      a.setAttribute('href', '/app/' + chatId)
+      const span = mainPage.doc.createElement('span')
+      span.setAttribute('class', 'title-text')
+      span.setAttribute('data-test-id', 'conversation-title')
+      span.textContent = label
+      a.append(span)
+      item.append(a)
+      if (withRenameMenu) {
+        const menuBtn = mainPage.doc.createElement('button')
+        menuBtn.setAttribute('data-test-id', 'actions-menu-button')
+        menuBtn.textContent = 'More'
+        menuBtn.onclick = () => {
+          const menuItem = mainPage.doc.createElement('button')
+          menuItem.setAttribute('data-test-id', 'rename-button')
+          menuItem.setAttribute('role', 'menuitem')
+          menuItem.textContent = '重命名'
+          menuItem.onclick = () => {
+            menuItem.remove()
+            const dlg = mainPage.doc.createElement('div')
+            dlg.setAttribute('role', 'dialog')
+            const inp = mainPage.doc.createElement('input')
+            const saveB = mainPage.doc.createElement('button')
+            saveB.setAttribute('data-test-id', 'save-button')
+            saveB.textContent = '保存'
+            saveB.onclick = () => {
+              officialRenamedTo = inp.value
+              span.textContent = inp.value
+              dlg.remove()
+            }
+            dlg.append(inp, saveB)
+            mainPage.doc.body.append(dlg)
+          }
+          mainPage.doc.body.append(menuItem)
+        }
+        item.append(menuBtn)
+      }
+      convList.append(item)
+      return {item, span}
+    }
+
+    const rowMain = addRow('parent', '量化平台架构优化与重构')
+    const rowOwl = addRow('owl-main', 'OWL platform')
+    const rowOldBranch = addRow('old-b1', '分支 · 彩票尾部假设因子的拆分与重构')
+    const rowNewBranch = addRow('child-taonex', '分支 · 量化平台架构优化与重构', true)
+    mainPage.doc.body.append(convList)
+
+    const mainWin = {
+      top: null,
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener: () => {},
+      getSelection: () => ({rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {}}),
+      getComputedStyle: el => el.style
+    }
+    mainWin.top = mainWin
+    // Add getElementById support for fold bar lookup
+    mainPage.doc.getElementById = id => mainPage.doc.querySelector('#' + id)
+
+    vm.runInNewContext(geminiCode, {
+      window: mainWin,
+      document: mainPage.doc,
+      location: mainPage.locationObj,
+      chrome: {
+        runtime: {id: 'acwe2e', sendMessage: msg => sendFromTab(1, msg), onMessage: {addListener: () => {}}},
+        storage: {onChanged: {addListener: () => {}}}
+      },
+      crypto,
+      TextEncoder,
+      MutationObserver: class { observe() {} disconnect() {} },
+      InputEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      KeyboardEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      Event: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      getComputedStyle: el => el.style,
+      getSelection: mainWin.getSelection,
+      innerWidth: 1440,
+      innerHeight: 900,
+      navigator: {clipboard: {writeText: async () => {}}},
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
+      clearInterval
+    })
+
+    await new Promise(r => setTimeout(r, 700))
+
+    // Main conversations remain visible; cluttered branch conversations are folded!
+    assert.notEqual(rowMain.item.style.display, 'none', 'Active/main conversation remains visible')
+    assert.notEqual(rowOwl.item.style.display, 'none', 'Other main conversation remains visible')
+    assert.equal(rowOldBranch.item.style.display, 'none', 'Legacy 分支 · ... row is neatly folded')
+    assert.equal(rowNewBranch.item.style.display, 'none', 'Tracked side-branch row is neatly folded')
+    const foldBar = mainPage.doc.getElementById('acw-sidebar-fold-bar')
+    assert.ok(foldBar, 'Collapsible branch summary pill mounted in left sidebar')
+    assert.match(foldBar.textContent, /已折叠收纳 2 条侧边分支/)
+
+    // Official Gemini rename executed automatically with [分支·原对话] prefix!
+    assert.equal(officialRenamedTo, '[分支·量化平台架构优化与重构] 帮我放行 Taonex 权限并查一下 edinet key 在哪？')
+    assert.equal(stores.local.nodes.find(n => n.id === nodeId).renamed, true)
+
+    // Clicking the fold bar expands the folded side branches on demand
+    foldBar.click()
+    assert.equal(rowNewBranch.item.style.display, '', 'Clicking fold pill expands side branches')
   } finally {
     intervals.forEach(clearInterval)
   }

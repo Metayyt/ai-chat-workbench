@@ -1,4 +1,4 @@
-# AI Chat Workbench · v0.2.0
+# AI Chat Workbench · v0.3.0
 
 在 Gemini 回复中选中一句话，直接在**当前 Chrome 窗口分页**（或**右侧栏内嵌分屏**）自动创建原生分支、自动填入发送追问、自动放行 Gemini / Taonex 工具权限弹窗，并在回答完成后自动提取结论回工作台并关闭临时分支分页。沿用浏览器内的登录和模型选择，额度、历史和订阅仍由平台管理。
 
@@ -9,7 +9,7 @@
 ## 在 Google Chrome 中安装（两种方式任选其一）
 
 ### 方式一：下载 Release 发布包
-1. 前往本仓库 [Releases](https://github.com/Metayyt/ai-chat-workbench/releases) 页面，下载最新附件 `ai-chat-workbench-0.2.0.zip`，解压到电脑上一个固定不删的文件夹。
+1. 前往本仓库 [Releases](https://github.com/Metayyt/ai-chat-workbench/releases) 页面，下载最新附件 `ai-chat-workbench-0.3.0.zip`，解压到电脑上一个固定不删的文件夹。
 2. 在桌面版 Google Chrome（116+）地址栏输入 `chrome://extensions` 并回车，打开右上角的 **「开发者模式」** 开关。
 3. 点击左上角 **「加载已解压的扩展程序」**，选中刚刚解压出来的文件夹（里面直接包含 `manifest.json`）。
 4. 点击浏览器右上角拼图图标把 **AI Chat Workbench** 固定到工具栏，刷新已打开的 [Gemini](https://gemini.google.com/app) 网页即可使用。
@@ -46,6 +46,6 @@ npm run build
 npm run e2e
 ```
 
-构建产物输出在 `dist/ai-chat-workbench/` 与 `dist/ai-chat-workbench-0.2.0.zip`。
+构建产物输出在 `dist/ai-chat-workbench/` 与 `dist/ai-chat-workbench-0.3.0.zip`。
 
 [隐私政策](PRIVACY.md) · [商店上架材料](store/STORE_LISTING.md) · [架构与研究](docs/RESEARCH.md) · [路线图](docs/ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)
