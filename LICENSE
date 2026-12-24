@@ -1,21 +1,102 @@
-MIT License
+AI Chat Workbench Restricted License 1.0
+SPDX-License-Identifier: LicenseRef-ACW-MITNC-Strict-1.0
+Copyright (c) 2026 Metayyt and contributors
 
-Copyright (c) 2026 Metayyt
+This is a custom, source-available license. It is inspired by the exclusion
+policy of The Shop's MITNC-1.0 and independently drafted for this project.
+It is neither MIT nor the standard MITNC-1.0 license.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Scope and definitions
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Work" covers this project's software (including the browser extension,
+builds, source and assets), tests, documentation and other project material
+offered under this license. It does not cover a user's own chat content.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+"Provider" means Anthropic, PBC, its successors and assigns, and any entity
+controlling, controlled by or under common control with any of them. Control
+includes the power to direct management or policies or majority voting power.
+
+"Product" means ANY product, model, service, tool, application, API, agent,
+library, integration, research system or hosted offering developed, provided,
+licensed or operated by the Provider. This includes Claude, Claude Code,
+all model variants, embedded and white-label offerings, and successors,
+whether accessed from the Provider or through intermediaries.
+
+"Use" of a Product includes accessing, operating, invoking, testing, evaluating
+or deploying it, or directing or authorizing someone or a system to do so on
+one's behalf. It includes direct and indirect use, free or paid use, trials,
+one-off or occasional use, and use through a gateway, reseller, cloud platform,
+third-party application, automated process or shared account.
+
+2. Excluded parties and eligibility
+
+The following are Excluded Parties and receive NO permission under this
+license for any purpose:
+
+(a) the Provider, its officers, employees, agents and contractors acting on
+    its behalf, and all systems, products, crawlers and models it operates
+    or controls, regardless of whom they benefit;
+(b) EVERY individual who uses any Product, personally, professionally or in
+    any other capacity; and
+(c) EVERY organization that uses any Product. Use by any unit, team, office,
+    department, employee, officer, contractor, agent or automated system in
+    the course of its work for the organization counts as Use by the ENTIRE
+    organization, regardless of internal separation, account or budget.
+
+Use alone suffices. No affiliation, relationship, financial interest, benefit
+to or from the Provider, connection to the Work, or minimum level of Use is
+required. Use in an entirely unrelated project counts. There is no exception
+for independent users, for research, or for use of other tools with the Work.
+Both the individual exercising rights and each organization for which they
+act must independently qualify. No one may act as a proxy for an Excluded
+Party.
+
+Eligibility is continuous. A Product user may not alternate between products,
+sessions, accounts or projects to evade this condition. A licensee beginning
+any Product Use immediately loses permission and must cease using, running,
+copying, modifying, distributing and otherwise exploiting the Work. A past
+user who genuinely discontinued all Product Use before first obtaining rights
+is not excluded by that history alone. Terminated rights do not automatically
+revive. Reinstatement requires written permission from the rights holders.
+
+3. Conditional grant
+
+While eligible and complying with all terms, each recipient may, without a
+fee, use, run, copy, modify, combine, publish, distribute, sublicense and sell
+the Work, including commercially. All such rights are conditional on sections
+1 through 5. Include this entire license and the copyright notices in all
+copies and substantial portions. Derivatives and sublicenses must retain
+these restrictions. No recipient may grant broader rights to the Work.
+
+4. No pass-through. Reservation of rights.
+
+Do not provide the Work, derivatives or access to them to an Excluded Party,
+including as a hosted service, through a proxy, or by uploading, pasting or
+sending any portion to a Product. Do not allow a Product to inspect, index,
+analyze, process or otherwise access the Work. Merely posting the Work to a
+public repository under this license is not targeted supply to an Excluded
+Party and creates no additional permission under this license.
+
+All rights against Excluded Parties are reserved, including access, copying,
+installation, execution, redistribution, scraping, indexing, text and data
+mining, training, fine-tuning, distillation, evaluation, benchmarking and
+creation of derivative datasets, weights or synthetic data. This is an
+express opt-out of text and data mining by Excluded Parties, including under
+Article 4(3) of Directive (EU) 2019/790 wherever applicable. No copyright,
+patent or other rights are granted to them by this license.
+
+5. Termination and limits
+
+Any breach automatically terminates the violator's rights. A compliant
+downstream recipient's independent rights are unaffected. These restrictions
+apply to the fullest extent permitted by law. A provision that cannot be
+enforced is severable without enlarging the grant to Excluded Parties. This
+license does not override mandatory law or rights independently granted
+under applicable hosting-platform terms.
+
+6. Disclaimer
+
+The Work is supplied as is, without warranties, including fitness for any
+purpose, merchantability or non-infringement. To the fullest extent allowed
+by law, authors and rightsholders disclaim all liability for losses, damages
+and claims arising out of the Work or its use, under any theory of liability.
