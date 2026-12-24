@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "AI Chat Workbench",
+  "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "description": "选中 Gemini 回答，在独立侧窗追问。用本地分支树管理研究资料和结论。",
+  "permissions": ["sidePanel", "storage"],
+  "host_permissions": ["https://gemini.google.com/*"],
+  "background": {"service_worker":"worker.js","type":"module"},
+  "icons": {"16":"icon16.png","32":"icon32.png","48":"icon48.png","128":"icon128.png"},
+  "action": {"default_title":"打开 AI Chat Workbench"},
+  "side_panel": {"default_path":"panel.html"},
+  "content_scripts": [{
+    "matches":["https://gemini.google.com/*"],
+    "js":["gemini.js"]
+  }],
+  "content_security_policy": {
+    "extension_pages":"default-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+  }
+}

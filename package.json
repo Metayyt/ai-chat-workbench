@@ -1,0 +1,12 @@
+{
+  "name":"ai-chat-workbench",
+  "version":"0.1.0",
+  "license":"SEE LICENSE IN LICENSE",
+  "type":"module",
+  "private":true,
+  "scripts": {
+    "test":"node --test tests/*.test.js",
+    "build":"python3 scripts/build.py",
+    "e2e":"python3 tests/browser.py"
+  }
+}

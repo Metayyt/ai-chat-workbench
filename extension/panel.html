@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Chat Workbench</title>
+<link rel="stylesheet" href="panel.css">
+<header>
+  <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#123e35"/><path d="M11 24V10m0 10Q23 20 23 11" stroke="#d8f786" stroke-width="2" fill="none"/><g fill="#d8f786"><circle cx="11" cy="9" r="3"/><circle cx="11" cy="25" r="3"/><circle cx="23" cy="10" r="3"/></g></svg>
+  <strong>AI Chat Workbench</strong><small>本地存储</small>
+</header>
+<nav><button id="treeTab" aria-pressed="true">对话树</button><button id="libTab" aria-pressed="false">资料与提示词</button></nav>
+<main>
+<section id="tree">
+<div class="row"><input id="search" type="search" aria-label="搜索" placeholder="搜索分支、项目、选段或结论"><button id="new" title="手动添加分支">＋ 新建</button></div>
+<div id="list"></div>
+<div id="empty">
+  <svg viewBox="0 0 200 110" width="180" aria-hidden="true"><g stroke="#699b80" stroke-width="1.6" fill="none"><path d="M38 55H94Q108 55 108 42V33Q108 20 123 20H162M86 55H162M74 55Q88 55 88 70V78Q88 91 103 91H136"/><circle cx="38" cy="55" r="10" fill="#163f35"/><circle cx="86" cy="55" r="5" fill="white"/><circle cx="162" cy="55" r="6" fill="white"/><circle cx="136" cy="91" r="6" fill="white"/><circle cx="162" cy="20" r="13" fill="#d6f580"/></g></svg>
+  <h2>从一句话开始</h2><p>在 Gemini 回答中选中文字，点击「侧边追问」。分支会保存在这里。</p>
+  <a href="https://gemini.google.com/app" target="_blank" rel="noreferrer">打开 Gemini ↗</a>
+</div>
+<section id="detail" hidden>
+<div class="row"><span class="tag" id="site"></span><span id="saved"></span><button id="parent">原会话 ↗</button></div>
+<input id="title" maxlength="100" aria-label="分支标题">
+<blockquote id="quote"></blockquote>
+<label>追问<textarea id="question" maxlength="8000" placeholder="想从哪个角度继续？"></textarea></label>
+<details id="materials"><summary id="materialsTitle">补充资料</summary><textarea id="context" maxlength="48000" aria-label="补充资料" placeholder="粘贴资料，或从资料库添加"></textarea></details>
+<div id="launch">
+<button class="primary" id="native">创建 Gemini 原生分支 ↗</button>
+<div class="row"><button id="fresh">Gemini 新会话</button><button id="handoff">复制到 ChatGPT ↗</button></div>
+<p id="tip">原生分支继承历史。新会话只带选段、资料和问题。请在独立侧窗检查后手动发送。</p>
+<details><summary>手动关联已有子会话</summary><div class="row"><input type="url" id="url" placeholder="粘贴独立会话链接" aria-label="子会话链接"><button id="link">关联</button></div></details>
+</div>
+<button class="primary" id="resume">恢复分支 ↗</button>
+<hr>
+<label>分支结论<textarea id="note" maxlength="24000" placeholder="粘贴或整理研究结论…"></textarea></label>
+<div class="row"><button id="merge">复制结论并打开原会话</button><button id="star">收藏选段</button></div>
+<label>所属项目<input id="project" maxlength="60" placeholder="未分类" list="projects"></label>
+<datalist id="projects"></datalist>
+<div class="row wrap"><button id="copy">复制追问</button><button id="packet">导出 JSON</button><button class="danger" id="delete">删除分支</button></div>
+</section>
+<button id="export">导出全部分支 · Markdown ↓</button>
+</section>
+<section id="lib" hidden>
+<h2>资料与提示词</h2>
+<p>从网页或论文粘贴摘录，也可导入纯文本。点击「加入」后检查内容，再自行发送。</p>
+<textarea id="clip" maxlength="24000" placeholder="输入选段、出处或提示词…" aria-label="新资料"></textarea>
+<div class="row wrap"><button id="add">保存资料</button><button id="prompt">存为提示词</button><button id="import">导入文件</button></div>
+<input id="file" type="file" accept=".txt,.md" hidden>
+<div id="library"></div>
+</section>
+</main>
+<dialog id="manual">
+<h2>从选段创建分支</h2>
+<label>Gemini 或 ChatGPT 会话链接<input type="url" id="source" placeholder="https://…"></label>
+<label>引用选段<textarea id="passage" maxlength="12000"></textarea></label>
+<div class="row"><button id="cancel">取消</button><button id="create">保存分支</button></div>
+<p id="invalid"></p>
+</dialog>
+<div role="status" id="toast" hidden></div>
+<script type="module" src="panel.js"></script>
+</html>
