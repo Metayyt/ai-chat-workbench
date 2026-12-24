@@ -1,5 +1,6 @@
 import {
-  route, pageUrl, validateChild, branch, compose, normalizeSettings, formatBranchChatTitle, cleanParentTitle
+  route, pageUrl, validateChild, branch, compose, normalizeSettings,
+  formatBranchChatTitle, cleanParentTitle, sameGeminiAccount
 } from './core.js'
 
 const {local, session} = chrome.storage
@@ -31,7 +32,6 @@ if (chrome.declarativeNetRequest?.updateSessionRules) {
   }).catch(() => {})
 }
 
-// One-time migration to v0.3+: switch legacy default ('tab') to Side Panel 'embed' mode.
 const migrated = ready.then(async () => {
   const {settings, settingsVersion = 0} = await local.get(['settings', 'settingsVersion'])
   if (settingsVersion < 3) {
@@ -44,7 +44,6 @@ const migrated = ready.then(async () => {
   }
 }).catch(() => {})
 
-// Hot-inject fresh content script into already-open Gemini & Gemini Notebook tabs on install/reload.
 export async function reinjectOpenGeminiTabs() {
   if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return
   const tabs = await chrome.tabs.query({
@@ -88,14 +87,14 @@ async function getSettingsAndStats() {
 }
 
 function mergeNotebooks(existing = [], incoming = []) {
-  const byUrl = new Map()
+  const byId = new Map()
   for (const item of [...incoming, ...existing]) {
     const r = route(item?.url || '')
-    if (!r?.notebookUrl) continue
+    if (!r?.notebookUrl || !r?.notebookId) continue
     const cleanTitle = cleanParentTitle(item?.title || '') || `Notebook ${r.notebookId.slice(0, 8)}`
-    const prev = byUrl.get(r.notebookUrl)
+    const prev = byId.get(r.notebookId)
     if (!prev) {
-      byUrl.set(r.notebookUrl, {
+      byId.set(r.notebookId, {
         id: r.notebookId,
         title: cleanTitle,
         url: r.notebookUrl,
@@ -106,7 +105,7 @@ function mergeNotebooks(existing = [], incoming = []) {
       prev.title = cleanTitle
     }
   }
-  return [...byUrl.values()].slice(0, 40)
+  return [...byId.values()].slice(0, 40)
 }
 
 async function focusExistingTab(windowId, canonicalUrl) {
@@ -170,20 +169,23 @@ async function openInWindowTab(targetUrl, windowId, job, cfg, originTabId = null
   return {opened: 'tab', tabId}
 }
 
+let launchSeq = 0
 async function openSurface(url, windowId, job, cfg, originTabId = null, resumeId = '', forceEmbedReload = false) {
   const target = route(url)
   if (!target) throw Error('不允许访问此地址')
 
   if (cfg.openMode === 'embed' && target.site === 'Gemini') {
+    const seq = ++launchSeq
     const state = {
       embedView: {
         url: target.url,
         nodeId: job?.id || resumeId || '',
         ts: Date.now(),
+        seq,
         ...(forceEmbedReload ? {forceReload: true} : {})
       }
     }
-    if (job) state[embedJobKey] = {...job, phase: 'init', expires: Date.now() + 600000}
+    if (job) state[embedJobKey] = {...job, seq, phase: 'init', expires: Date.now() + 600000}
     else await session.remove(embedJobKey)
     await session.set(state)
     if (windowId) chrome.sidePanel.open({windowId}).catch(() => {})
@@ -215,8 +217,6 @@ async function launchBranchNode(n, requestedMode, windowId, cfg, originTabId = n
     effectiveMode = 'notebook'
     start = nbUrl
   } else if (requestedMode === 'native') {
-    // Workspace routes (/notebook/<id>, /gem/<id>, notebook.google.com/notebook/<id>) open a new
-    // project/notebook chat composer on load rather than showing a forkable saved /app/<id> turn.
     if (from?.isWorkspace) {
       if (nbUrl) {
         effectiveMode = 'notebook'
@@ -236,7 +236,6 @@ async function launchBranchNode(n, requestedMode, windowId, cfg, originTabId = n
       start = n.source
     }
   } else {
-    // 'fresh': stay inside the same Notebook or Gem workspace if the node belongs to one!
     if (nbUrl) {
       effectiveMode = 'notebook'
       start = nbUrl
@@ -287,15 +286,27 @@ async function handle(m, sender) {
     getSettingsAndStats()
   ])
 
-  const liveUrl = m?.href && route(m.href)?.site === 'Gemini' && sender?.frameId > 0
+  const isSubFrame = typeof sender?.frameId === 'number' && sender.frameId > 0
+  const liveUrl = (isSubFrame || m?.inPanelEmbed) && m?.href && route(m.href)?.site === 'Gemini'
     ? m.href
     : (pageUrl(sender) || m?.href || '')
   const src = route(liveUrl)
   const tab = sender.tab
-  const isTopGemini = src?.site === 'Gemini' && Boolean(tab) && (sender.frameId === 0 || sender.frameId === undefined)
-  const isEmbedGemini = src?.site === 'Gemini' && sender.frameId > 0 && (!tab || tab.url === panel)
+  // Side Panel iframes can report sender.tab as undefined, id: -1, or the docked host tab depending on Chromium build.
+  const isEmbedGemini = src?.site === 'Gemini' && (
+    Boolean(m?.inPanelEmbed) ||
+    (isSubFrame && (!tab || tab.id < 0 || tab.url === panel))
+  )
+  const isTopGemini = !isEmbedGemini && src?.site === 'Gemini' && Boolean(tab) && (sender.frameId === 0 || sender.frameId === undefined)
 
   if (isTopGemini || isEmbedGemini) {
+    if (m.type === 'embedUrlSync' && isEmbedGemini) {
+      const cur = (await session.get('embedView')).embedView
+      if (cur && cur.url !== src.url) {
+        await session.set({embedView: {...cur, url: src.url, forceReload: false, ts: Date.now()}})
+      }
+      return true
+    }
     if (m.type === 'syncNotebooks') {
       if (Array.isArray(m.notebooks) && m.notebooks.length) {
         const merged = mergeNotebooks(notebooks, m.notebooks)
@@ -320,7 +331,7 @@ async function handle(m, sender) {
       return {settings: cfg, stats, branches: branchSummaries, notebooks}
     }
     if (m.type === 'markRenamed') {
-      const target = nodes.find(x => x.id === m.id || (m.url && x.url === route(m.url)?.url))
+      const target = nodes.find(x => x.id === m.id || (m.url && route(x.url)?.id === route(m.url)?.id))
       if (target && !target.renamed) {
         target.renamed = true
         await local.set({nodes})
@@ -348,7 +359,7 @@ async function handle(m, sender) {
       const n = branch(nodes, {...m, source: captureSource, branchPrefix: cfg.branchPrefix})
       const nextNodes = [n, ...nodes]
       await local.set({nodes: nextNodes})
-      const owner = tab?.id
+      const owner = tab?.id && tab.id >= 0
         ? ((await session.get(ownerKey(tab.id)))[ownerKey(tab.id)] ?? tab.windowId)
         : (await chrome.windows.getLastFocused().catch(() => ({id: null}))).id
       if (owner) await session.set({['focus:' + owner]: n.id})
@@ -371,17 +382,19 @@ async function handle(m, sender) {
     const job = (await session.get(slotKey))[slotKey]
     if (!job || Date.now() > job.expires) return null
     const n = nodes.find(x => x.id === job.id)
-    if (!n || (route(n.source)?.site === 'Gemini' && route(n.source).home !== src.home)) return null
+    if (!n || (route(n.source)?.site === 'Gemini' && !sameGeminiAccount(route(n.source).home, src.home))) return null
 
     if (m.type === 'hello') {
       const chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       const payload = {
         id: n.id,
+        seq: job.seq || 0,
         source: n.source,
         notebookUrl: resolveNotebookUrlForNode(n),
         notebookTitle: n.notebookTitle || '',
         quote: n.quote,
         anchor: n.anchor,
+        turnIndex: typeof n.turnIndex === 'number' ? n.turnIndex : -1,
         draft: compose(n),
         chatTitle,
         autoRename: Boolean(cfg.autoRenameBranch),
@@ -391,7 +404,12 @@ async function handle(m, sender) {
         settings: cfg
       }
       if (job.phase === 'init') {
-        if (job.mode === 'native' && src.url !== n.source) return null
+        if (job.mode === 'native') {
+          const expectedSrc = route(n.source)
+          if (src.id !== expectedSrc?.id || src.kind !== expectedSrc?.kind) return null
+          await session.set({[slotKey]: {...job, phase: 'forking'}})
+          return {...payload, mode: 'native'}
+        }
         if (job.mode === 'notebook') {
           const expectedNbId = route(job.targetUrl || resolveNotebookUrlForNode(n))?.notebookId
           if (!src.notebookId || (expectedNbId && src.notebookId !== expectedNbId)) return null
@@ -404,7 +422,7 @@ async function handle(m, sender) {
         await session.set({[slotKey]: {...job, phase: 'forking'}})
         return {...payload, mode: job.mode}
       }
-      if (job.phase === 'forking' && job.mode === 'native' && src.id && !src.isWorkspace && src.url !== n.source && !n.url) {
+      if (job.phase === 'forking' && job.mode === 'native' && src.id && !src.isWorkspace && src.id !== route(n.source)?.id && !n.url) {
         n.url = validateChild(nodes, n, src.url, 'Gemini')
         n.chatTitle = chatTitle
         n.status = job.autoSubmit ? 'answering' : 'linked'
@@ -418,7 +436,7 @@ async function handle(m, sender) {
     if (m.type === 'bind' && (job.phase === 'forking' || job.phase === 'answering')) {
       const rawActual = isEmbedGemini ? (m.url || liveUrl) : (await chrome.tabs.get(tab.id)).url
       const actual = route(rawActual)
-      if (!actual?.id || actual.isWorkspace || actual.url !== route(m.url)?.url || actual.home !== src.home) {
+      if (!actual?.id || actual.isWorkspace || actual.id !== route(m.url)?.id || !sameGeminiAccount(actual.home, src.home)) {
         throw Error('会话地址未确认，请稍后再试')
       }
       if (!n.url) n.url = validateChild(nodes, n, actual.url, 'Gemini')
@@ -437,7 +455,7 @@ async function handle(m, sender) {
         n.note = appendNote(n.note, m.answer)
       }
       if (!n.url && src?.id) {
-        if (!src.isWorkspace && src.url !== n.source) {
+        if (!src.isWorkspace && src.id !== route(n.source)?.id) {
           try { n.url = validateChild(nodes, n, src.url, 'Gemini') } catch {}
         } else if (src.isWorkspace) {
           n.url = src.url
@@ -462,9 +480,10 @@ async function handle(m, sender) {
         ? nbUrl
         : (from?.gemUrl || src.home)
       const nextMode = (job.mode === 'native' && nbUrl) ? 'notebook' : 'fresh'
-      await session.set({[slotKey]: {...job, mode: nextMode, targetUrl, phase: 'init'}})
+      const seq = ++launchSeq
+      await session.set({[slotKey]: {...job, mode: nextMode, targetUrl, seq, phase: 'init'}})
       if (isEmbedGemini) {
-        await session.set({embedView: {url: targetUrl, nodeId: n.id, ts: Date.now(), forceReload: true}})
+        await session.set({embedView: {url: targetUrl, nodeId: n.id, seq, ts: Date.now(), forceReload: true}})
       } else {
         await chrome.tabs.update(tab.id, {url: targetUrl})
       }
@@ -497,7 +516,8 @@ async function handle(m, sender) {
       await local.set({notebooks: merged})
     }
     await session.remove(embedJobKey)
-    const embedView = {url: target.url, nodeId: m.nodeId || '', ts: Date.now(), forceReload: true}
+    const seq = ++launchSeq
+    const embedView = {url: target.url, nodeId: m.nodeId || '', seq, ts: Date.now(), forceReload: true}
     await session.set({embedView})
     return embedView
   }
@@ -590,7 +610,7 @@ async function handle(m, sender) {
       }
       if (m.mode === 'resume' && n.url) {
         const resumeCfg = m.forceTab ? {...cfg, openMode: 'tab'} : cfg
-        return openSurface(n.url, m.windowId, null, resumeCfg, null, n.id)
+        return openSurface(n.url, m.windowId, null, resumeCfg, null, n.id, true)
       }
       if (n.url) throw Error('此分支已关联，请恢复会话')
       if (m.mode === 'handoff') {
@@ -604,7 +624,6 @@ async function handle(m, sender) {
   throw Error('操作无效')
 }
 
-// Keep cached openMode synchronously so chrome.sidePanel.open preserves user gesture on capture!
 let cachedOpenMode = 'embed'
 migrated.then(() => local.get('settings')).then(({settings}) => {
   cachedOpenMode = normalizeSettings(settings).openMode
@@ -617,7 +636,7 @@ chrome.storage.onChanged?.addListener((changes, area) => {
 
 let queue = Promise.resolve()
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
-  if (m.type === 'capture' && sender.tab && (!m.launch || cachedOpenMode === 'embed')) {
+  if (m.type === 'capture' && sender.tab && sender.tab.id >= 0 && (!m.launch || cachedOpenMode === 'embed')) {
     chrome.sidePanel.open({windowId: sender.tab.windowId}).catch(() => {})
   }
   queue = queue.then(() => handle(m, sender)).then(value => reply({value}), e => reply({error: e.message}))

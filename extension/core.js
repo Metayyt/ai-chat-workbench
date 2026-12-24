@@ -37,7 +37,6 @@ export function cleanParentTitle(raw) {
     .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
     .replace(/\s+/g, ' ')
     .trim()
-  // Strip existing branch markers so nested branches never double-prefix like [分支·[分支·X]]
   let prev = ''
   while (t && t !== prev) {
     prev = t
@@ -97,8 +96,6 @@ export function cleanApprovalToken(raw) {
     .toLowerCase()
 }
 
-// Match only mutually-paired inline confirmation button groups (2..5 buttons).
-// Never matches destructive dialogs (Delete / Sign out / Clear) or generic toolbars.
 export function matchApprovalGroup(rawLabels, policy = 'always') {
   if (policy === 'off' || !Array.isArray(rawLabels) || rawLabels.length < 2 || rawLabels.length > 5) {
     return -1
@@ -129,6 +126,18 @@ export function matchApprovalGroup(rawLabels, policy = 'always') {
     return allowIndices[0]
   }
   return -1
+}
+
+// Normalize Google account slot: '' and '/u/0' both map to default slot '0', while '/u/1' -> '1', etc.
+export function accountSlotOfHome(homeUrl) {
+  if (typeof homeUrl !== 'string') return '0'
+  const m = homeUrl.match(/\/u\/(\d+)(?:\/|$)/)
+  return m ? m[1] : '0'
+}
+
+export function sameGeminiAccount(homeA, homeB) {
+  if (!homeA || !homeB) return true
+  return accountSlotOfHome(homeA) === accountSlotOfHome(homeB)
 }
 
 // Persist only canonical, restorable chat and Notebook addresses. Never store query parameters.
@@ -241,8 +250,6 @@ export function route(raw) {
   }
 }
 
-// MV3 sender.url stays on the document's first URL after Gemini SPA navigations.
-// For embedded subframes (frameId > 0), sender.url is the iframe's own Gemini URL.
 export function pageUrl(sender) {
   if (sender?.frameId > 0) return sender?.url || sender?.tab?.url || ''
   return sender?.tab?.url || sender?.url || ''
@@ -252,7 +259,7 @@ export function validateChild(nodes, node, address, site) {
   const next = route(address)
   const from = route(node.source)
   if (!next?.id || next.isWorkspace || next.site !== site) throw Error('请提供有效的官方会话链接')
-  if (site === 'Gemini' && from?.site === site && next.home !== from.home)
+  if (site === 'Gemini' && from?.site === site && !sameGeminiAccount(next.home, from.home))
     throw Error('Google 账号路径已变化，请检查账号')
   if (nodes.some(n => [n.url, n.source].some(link => {
     const r = route(link)
@@ -272,10 +279,11 @@ export function branch(nodes, capture, id = crypto.randomUUID()) {
 
   const capNb = capture.notebookUrl ? route(capture.notebookUrl) : null
   const notebookUrl = src.notebookUrl ||
-    (capNb?.notebookUrl && capNb.home === src.home ? capNb.notebookUrl : '') ||
+    (capNb?.notebookUrl && sameGeminiAccount(capNb.home, src.home) ? capNb.notebookUrl : '') ||
     parent?.notebookUrl || ''
   const notebookTitle = cleanParentTitle(capture.notebookTitle || parent?.notebookTitle || '')
   const parentTitle = cleanParentTitle(capture.parentTitle || notebookTitle || parent?.parentTitle || parent?.title || '')
+  const turnIndex = typeof capture.turnIndex === 'number' && capture.turnIndex >= 0 ? capture.turnIndex : -1
 
   const node = {
     id,
@@ -292,6 +300,7 @@ export function branch(nodes, capture, id = crypto.randomUUID()) {
     project: parent?.project || notebookTitle || '',
     role: capture.role === 'user' ? 'user' : 'answer',
     anchor: capture.anchor || '',
+    turnIndex,
     question,
     note: '',
     context: '',
@@ -333,7 +342,6 @@ export function markdown(nodes) {
   ).join('\n\n---\n\n') + '\n'
 }
 
-// Opt-in offline handoff. No transport, URLs, or account metadata.
 export function packet(n) {
   return {schema: 'workbench.context.v1', quote: n.quote, context: n.context, question: n.question, conclusion: n.note}
 }

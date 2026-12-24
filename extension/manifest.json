@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Chat Workbench",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "minimum_chrome_version": "116",
   "description": "选中 Gemini 或 Gemini Notebook 内容直接在右侧边栏内分支回答，支持 Notebook 侧边对话、分支自动重命名、左侧历史折叠与工具权限自动放行。",
   "permissions": ["sidePanel", "storage", "declarativeNetRequest", "scripting"],

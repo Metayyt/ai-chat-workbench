@@ -12,6 +12,7 @@ let activeBranchTabs = {}
 let activeTab = 'tree'
 let activeEmbedNodeId = ''
 let currentEmbedUrl = ''
+let lastEmbedSeq = -1
 
 const current = () => nodes.find(x => x.id === selected)
 const fields = ['title', 'question', 'context', 'note', 'project']
@@ -37,8 +38,6 @@ function on(id, callback) {
   }
 }
 
-// Keep #embedBox offscreen rather than display:none when viewing tree/settings
-// so Gemini's iframe maintains non-zero client rects for automated clicks.
 function switchTab(which) {
   activeTab = which
   const isChat = which === 'chat'
@@ -116,7 +115,8 @@ function renderNotebooksUI() {
 
 async function openDirectNotebook(url, title = '') {
   const ev = await send('openDirectEmbed', {url, title})
-  showEmbed(ev.url, '', true, title ? '📓 ' + title + ' · 侧边对话' : '')
+  if (typeof ev?.seq === 'number') lastEmbedSeq = ev.seq
+  showEmbed(ev.url, '', true, title ? '📓 ' + title + ' · 侧边对话' : '', true)
 }
 
 async function discoverNotebooksFromTabs(expand = false) {
@@ -159,7 +159,24 @@ function renderSettingsUI() {
   }
 }
 
-function showEmbed(url, nodeId = '', focusView = true, customTitle = '') {
+let navBounceTimer = null
+function navigateEmbedFrame(url, forceReload = false) {
+  const frame = $('embedFrame')
+  clearTimeout(navBounceTimer)
+  const attrSrc = frame.getAttribute('src') || ''
+  if (!forceReload && (frame.src === url || attrSrc === url)) return
+  // If iframe previously started at `url` and then navigated internally via SPA pushState
+  // (e.g. to a child branch or Notebook), outer `frame.src` still equals `url`!
+  // Bouncing through about:blank forces Chromium to navigate cleanly to `url`.
+  if (forceReload && (frame.src === url || attrSrc === url)) {
+    frame.src = 'about:blank'
+    navBounceTimer = setTimeout(() => { frame.src = url }, 20)
+  } else {
+    frame.src = url
+  }
+}
+
+function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceReload = false) {
   if (!url) return
   currentEmbedUrl = url
   activeEmbedNodeId = nodeId || ''
@@ -173,7 +190,7 @@ function showEmbed(url, nodeId = '', focusView = true, customTitle = '') {
   $('embedEmpty').hidden = true
   $('embedFrame').hidden = false
   $('liveDot').hidden = false
-  if ($('embedFrame').src !== url) $('embedFrame').src = url
+  navigateEmbedFrame(url, forceReload)
   renderNotebooksUI()
   if (focusView) switchTab('chat')
 }
@@ -181,6 +198,7 @@ function showEmbed(url, nodeId = '', focusView = true, customTitle = '') {
 function hideEmbed() {
   activeEmbedNodeId = ''
   currentEmbedUrl = ''
+  clearTimeout(navBounceTimer)
   $('embedFrame').src = 'about:blank'
   $('embedFrame').hidden = true
   $('embedEmpty').hidden = false
@@ -232,7 +250,7 @@ function status(n) {
   $('notebookLaunch').hidden = !hasNb
   if (hasNb) {
     const nbName = n.notebookTitle || notebooks.find(x => x.url === (n.notebookUrl || from?.notebookUrl))?.title || 'Notebook'
-    $('notebookLaunch').textContent = `📓 在 ${nbName.slice(0, 14)} 侧边对话中回答`
+    $('notebookLaunch').textContent = `📓 在 ${nbName.slice(0, 14)} 新对话中回答`
   }
   $('resumeBar').hidden = !n.url
   const targetLabel = settings.openMode === 'embed' ? '在侧边页面打开分支' : '恢复 ' + (route(n.url)?.site || '') + ' 分支 ↗'
@@ -399,7 +417,7 @@ on('create', async () => {
 for (const [btnId, mode] of [['native', 'native'], ['notebookLaunch', 'notebook'], ['fresh', 'fresh'], ['resume', 'resume'], ['parent', 'parent']]) {
   on(btnId, async () => {
     const res = await send('open', {mode})
-    if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected, true)
+    if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected, true, '', true)
   })
 }
 
@@ -459,10 +477,11 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
     if (changes.embedView?.newValue?.url) {
       const ev = changes.embedView.newValue
-      // Do not reload iframe if it already navigated in-place to the newly bound child URL!
-      const alreadyRunningSameNode = !ev.forceReload && activeEmbedNodeId && activeEmbedNodeId === ev.nodeId && !$('embedFrame').hidden
+      const isNewSeq = Boolean(ev.forceReload) && (typeof ev.seq !== 'number' || ev.seq !== lastEmbedSeq)
+      if (typeof ev.seq === 'number') lastEmbedSeq = ev.seq
+      const alreadyRunningSameNode = !isNewSeq && activeEmbedNodeId && activeEmbedNodeId === ev.nodeId && !$('embedFrame').hidden
       if (!alreadyRunningSameNode) {
-        showEmbed(ev.url, ev.nodeId, true)
+        showEmbed(ev.url, ev.nodeId, true, '', isNewSeq)
       } else {
         currentEmbedUrl = ev.url
         const n = nodes.find(x => x.id === ev.nodeId) || current()
@@ -526,6 +545,9 @@ renderSettingsUI()
 renderNotebooksUI()
 select((await session.get(key))[key])
 const initialEmbed = (await session.get('embedView')).embedView
-if (initialEmbed?.url && settings.openMode === 'embed') showEmbed(initialEmbed.url, initialEmbed.nodeId, true)
+if (initialEmbed?.url && settings.openMode === 'embed') {
+  if (typeof initialEmbed.seq === 'number') lastEmbedSeq = initialEmbed.seq
+  showEmbed(initialEmbed.url, initialEmbed.nodeId, true, '', false)
+}
 discoverNotebooksFromTabs(false).catch(() => {})
 renderLibrary()
