@@ -130,7 +130,7 @@ test('handoff contains only opt-in text, no source or metadata', () => {
 test('extension capabilities and destinations are closed by default', () => {
   const manifest = JSON.parse(readFileSync('extension/manifest.json'))
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*'])
-  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest'])
+  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest', 'scripting'])
   assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/)
   assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/gemini\.google\.com/)
   for (const file of readdirSync('extension').filter(x => /\.(js|html)$/.test(x))) {

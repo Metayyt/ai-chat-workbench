@@ -28,13 +28,18 @@ function createChromeMock() {
   const removedTabs = []
   const createdWindows = []
   const dnrRules = []
-  const listeners = {onMessage: [], onRemoved: []}
+  const injectedScripts = []
+  const listeners = {onMessage: [], onRemoved: [], onInstalled: []}
 
   const chrome = {
     runtime: {
       id: 'acwtestextensionid',
       getURL: p => `chrome-extension://acwtestextensionid/${p}`,
-      onMessage: {addListener: fn => listeners.onMessage.push(fn)}
+      onMessage: {addListener: fn => listeners.onMessage.push(fn)},
+      onInstalled: {addListener: fn => listeners.onInstalled.push(fn)}
+    },
+    scripting: {
+      executeScript: async spec => { injectedScripts.push(spec) }
     },
     sidePanel: {
       setPanelBehavior: () => {},
@@ -111,7 +116,7 @@ function createChromeMock() {
     })
   }
 
-  return {chrome, stores, tabs, removedTabs, createdWindows, dnrRules, dispatch}
+  return {chrome, stores, tabs, removedTabs, createdWindows, dnrRules, injectedScripts, dispatch}
 }
 
 test('worker opens branches in same-window Chrome tab (never popup), syncs answer, and auto-closes tab', async () => {
@@ -122,6 +127,8 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   // Verify DNR rule scopes iframe header removal strictly to extension initiatorId.
   assert.equal(env.dnrRules.length, 1)
   assert.deepEqual(env.dnrRules[0].addRules[0].condition.initiatorDomains, ['acwtestextensionid'])
+  assert.equal(env.injectedScripts.length, 1, 'Worker hot-injects gemini.js into open Gemini tabs on reload')
+  assert.deepEqual(env.injectedScripts[0].files, ['gemini.js'])
 
   const parentSender = {
     frameId: 0,

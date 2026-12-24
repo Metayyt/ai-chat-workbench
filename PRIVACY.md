@@ -14,6 +14,7 @@
 ### 2. 权限用途说明
 - `sidePanel`：在 Chrome 右侧边栏展示本地分支树、研究资料库与设置面板。
 - `storage`：在本地保存分支节点、提示词资料、临时会话关联状态与自动化偏好设置。
+- `scripting`：仅在扩展安装或更新重载时，将新版内容脚本热注入已打开的 `https://gemini.google.com/*` 标签页，免除用户刷新正在运行的长对话页面。
 - `declarativeNetRequest`：仅当用户选择「右侧栏内嵌分屏」模式时，仅针对由本扩展自身页面发起的 `https://gemini.google.com/*` 子框架请求移除框架嵌套限制响应头，绝不影响任何第三方网站。
 - `https://gemini.google.com/*` 主机权限与内容脚本：用于在用户选中回答片段时提供追问入口、触发原生分支菜单、按用户配置自动填入追问/放行工具确认卡并同步分支回答结论。
 
@@ -34,6 +35,7 @@
 ### 2. Permission Justifications
 - `sidePanel`: Renders the local branch tree, reference snippet library, and workflow preferences in Chrome's native Side Panel.
 - `storage`: Persists local branch trees, saved prompts/materials, ephemeral tab-binding state, and user settings locally in Chrome.
+- `scripting`: Used solely on extension install/reload to re-inject the content script into already-open `https://gemini.google.com/*` tabs so active conversations keep working without a page reload.
 - `declarativeNetRequest`: Uses a session rule strictly scoped to `initiatorDomains: [chrome.runtime.id]` on `https://gemini.google.com/*` `sub_frame` responses so the user can optionally view branched Gemini chats inside the extension's own Side Panel split view without affecting any external websites.
 - `https://gemini.google.com/*` Host Permission: Runs the content script on Gemini web pages to capture user-selected passages, invoke Gemini's native branch menu, optionally fill/submit follow-up drafts and confirm paired tool-action prompts per user settings, and sync completed branch conclusions back to the local workbench.
 

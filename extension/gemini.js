@@ -1,4 +1,10 @@
 (() => {
+  const INSTANCE_ID = crypto.randomUUID()
+  if (document.documentElement) {
+    if (!document.documentElement.dataset) document.documentElement.dataset = {}
+    document.documentElement.dataset.acwInstance = INSTANCE_ID
+  }
+
   const ANSWER_SEL = 'model-response, response-container, [data-test-id="model-response"]'
   const QUESTION_SEL = 'user-query, [data-test-id="user-query"]'
   const EXCLUDE_APPROVAL_ZONE = 'bard-sidenav, conversations-list, nav, header, rich-textarea, [role="navigation"], [role="menu"], [role="listbox"]'
@@ -21,7 +27,7 @@
   const TASK_CONTINUE = new Set(['继续', '繼續', 'continue'])
 
   const normalize = s => (s || '').replace(/\s+/g, ' ').trim()
-  const body = turn => turn.querySelector('message-content, .markdown') || turn
+  const body = turn => turn.querySelector('message-content, .model-response-text, .markdown') || turn
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
   const path = () => location.origin + location.pathname.replace(/\/$/, '')
   const isChat = () => /^\/(u\/\d+\/)?app\/[\w-]+\/?$/.test(location.pathname)
@@ -34,8 +40,67 @@
     permissionPolicy: 'always'
   }
   let lastApprovalAt = 0
+  let bubble = null
+  let bubbleFocused = false
+  let destroyed = false
   const clickedButtons = new WeakMap()
   const pendingVerify = new WeakSet()
+
+  // Remove orphaned floating bars left behind by v0.1.0 or prior reloaded instances.
+  function purgeStaleSurfaces() {
+    const rootEl = document.documentElement
+    if (!rootEl?.children) return
+    for (const el of [...rootEl.children]) {
+      if (el.tagName !== 'DIV') continue
+      const owner = el.dataset?.acwOwner || el.getAttribute?.('data-acw-owner')
+      const css = el.style?.cssText || el.getAttribute?.('style') || ''
+      const looksLikeWorkbenchBar = Boolean(owner) || (css.includes('2147483647') && css.includes('calc(100vw - 24px)'))
+      if (looksLikeWorkbenchBar && owner !== INSTANCE_ID) {
+        el.remove()
+      }
+    }
+  }
+
+  function isAlive() {
+    if (destroyed) return false
+    try {
+      if (!chrome?.runtime?.id) {
+        teardown()
+        return false
+      }
+      const activeId = document.documentElement?.dataset?.acwInstance
+      if (activeId && activeId !== INSTANCE_ID) {
+        teardown()
+        return false
+      }
+      return true
+    } catch {
+      teardown()
+      return false
+    }
+  }
+
+  let approvalObserver = null
+  let approvalInterval = null
+  function teardown() {
+    if (destroyed) return
+    destroyed = true
+    bubble?.remove()
+    bubble = null
+    if (approvalObserver) {
+      try { approvalObserver.disconnect() } catch {}
+      approvalObserver = null
+    }
+    if (approvalInterval) {
+      clearInterval(approvalInterval)
+      approvalInterval = null
+    }
+    document.removeEventListener?.('mouseup', onMouseUp)
+    document.removeEventListener?.('keyup', onKeyUp)
+    window.removeEventListener?.('scroll', onScroll, true)
+  }
+
+  purgeStaleSurfaces()
 
   async function fingerprint(turn) {
     const data = new TextEncoder().encode(normalize(body(turn).innerText))
@@ -43,7 +108,17 @@
   }
 
   async function request(type, fields = {}) {
-    const result = await chrome.runtime.sendMessage({type, href: location.href, ...fields})
+    if (!isAlive()) throw Error('扩展已热更新，请重新选段或刷新此页面')
+    let result
+    try {
+      result = await chrome.runtime.sendMessage({type, href: location.href, ...fields})
+    } catch (err) {
+      if (/Extension context invalidated/i.test(String(err?.message || err))) {
+        teardown()
+        throw Error('插件刚完成更新，请刷新一次当前 Gemini 标签页即可继续使用')
+      }
+      throw err
+    }
     if (result?.error) throw Error(result.error)
     return result?.value
   }
@@ -134,6 +209,9 @@
 
   function flashApprovalBadge(label) {
     const badge = document.createElement('div')
+    if (!badge.dataset) badge.dataset = {}
+    badge.dataset.acwOwner = INSTANCE_ID
+    badge.setAttribute('data-acw-owner', INSTANCE_ID)
     badge.style.cssText = 'all:initial;position:fixed;right:14px;bottom:14px;z-index:2147483647;font:600 12px/1.5 system-ui;color:#f4fff8;background:#123d34;border-radius:10px;padding:7px 12px;box-shadow:0 4px 16px #092d2e33;pointer-events:none'
     badge.textContent = '⚡ 已自动放行权限 · ' + label
     document.documentElement.append(badge)
@@ -141,6 +219,8 @@
   }
 
   function scanAndApprove() {
+    if (!isAlive()) return
+    purgeStaleSurfaces()
     if (settings.permissionPolicy === 'off') return
     const now = Date.now()
     for (const hit of collectApprovalCandidates()) {
@@ -149,7 +229,7 @@
       pendingVerify.add(hit.target)
       setTimeout(() => {
         pendingVerify.delete(hit.target)
-        if (settings.permissionPolicy === 'off' || !isVisible(hit.target) || isDisabled(hit.target)) return
+        if (!isAlive() || settings.permissionPolicy === 'off' || !isVisible(hit.target) || isDisabled(hit.target)) return
         const currentGroup = [...hit.container.querySelectorAll('button, [role="button"]')].filter(b =>
           !b.closest(EXCLUDE_APPROVAL_ZONE) && isVisible(b) && !isDisabled(b)
         )
@@ -168,7 +248,6 @@
     }
   }
 
-  // Sync permission policy immediately and watch live changes from Side Panel.
   request('getSettings').then(res => {
     if (res?.settings) settings = {...settings, ...res.settings}
     scanAndApprove()
@@ -176,6 +255,7 @@
 
   if (chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
+      if (!isAlive()) return
       if (area === 'local' && changes.settings?.newValue) {
         settings = {...settings, ...changes.settings.newValue}
         scanAndApprove()
@@ -184,7 +264,9 @@
   }
 
   let approvalTimer = null
-  const approvalObserver = new MutationObserver(() => {
+  approvalObserver = new MutationObserver(() => {
+    if (!isAlive()) return
+    purgeStaleSurfaces()
     if (settings.permissionPolicy === 'off' || approvalTimer) return
     approvalTimer = setTimeout(() => {
       approvalTimer = null
@@ -194,10 +276,14 @@
   if (document.documentElement) {
     approvalObserver.observe(document.documentElement, {childList: true, subtree: true, attributes: true})
   }
-  setInterval(scanAndApprove, 900)
+  approvalInterval = setInterval(scanAndApprove, 900)
 
   function surface() {
+    purgeStaleSurfaces()
     const host = document.createElement('div')
+    if (!host.dataset) host.dataset = {}
+    host.dataset.acwOwner = INSTANCE_ID
+    host.setAttribute('data-acw-owner', INSTANCE_ID)
     host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;max-width:calc(100vw - 24px)'
     const root = host.attachShadow({mode: 'closed'})
     const style = document.createElement('style')
@@ -235,7 +321,11 @@
           if (!e.isTrusted) return
           button.disabled = true
           try { await fn() } catch (error) {
-            show(error.message, {'关闭': {run: () => host.remove(), alt: true}})
+            const msg = String(error?.message || error)
+            const actionsMap = /刷新/.test(msg)
+              ? {'立即刷新页面': () => location.reload(), '关闭': {run: () => host.remove(), alt: true}}
+              : {'关闭': {run: () => host.remove(), alt: true}}
+            show(msg, actionsMap)
           } finally { button.disabled = false }
         }
         box.append(button)
@@ -244,8 +334,26 @@
     return {host, show}
   }
 
+  // Always prefer the outer <model-response> wrapper so footer action toolbars
+  // outside <response-container> remain inside `turn`.
+  function resolveOuterTurn(el) {
+    if (!el) return null
+    return el.closest('model-response, [data-test-id="model-response"]') ||
+      el.closest('user-query, [data-test-id="user-query"]') ||
+      el.closest('response-container')
+  }
+
   function getAnswerTurns() {
-    return [...document.querySelectorAll(ANSWER_SEL)].filter(el => !el.querySelector(ANSWER_SEL))
+    const seen = new Set()
+    const out = []
+    for (const raw of document.querySelectorAll(ANSWER_SEL)) {
+      const outer = raw.closest('model-response, [data-test-id="model-response"]') || raw
+      if (!seen.has(outer)) {
+        seen.add(outer)
+        out.push(outer)
+      }
+    }
+    return out
   }
 
   function getLatestAnswerText() {
@@ -254,15 +362,16 @@
     return normalize(body(turns[turns.length - 1]).innerText || '')
   }
 
-  let bubble = null
-  let bubbleFocused = false
   function offer() {
+    if (!isAlive()) return
     bubble?.remove()
     bubbleFocused = false
+    purgeStaleSurfaces()
     const sel = getSelection()
     if (!sel.rangeCount || sel.isCollapsed) return
     const range = sel.getRangeAt(0)
-    const turn = range.startContainer.parentElement?.closest(ANSWER_SEL + ',' + QUESTION_SEL)
+    const startNode = range.startContainer?.nodeType === 1 ? range.startContainer : range.startContainer?.parentElement
+    const turn = resolveOuterTurn(startNode)
     if (!turn || !turn.contains(range.endContainer) || turn.closest('[contenteditable=true]')) return
     const quote = sel.toString().trim()
     if (!quote) return
@@ -271,8 +380,9 @@
     const rect = range.getBoundingClientRect()
     const {show, host} = surface()
     bubble = host
-    host.style.left = Math.max(8, Math.min(innerWidth - 430, rect.left)) + 'px'
-    host.style.top = (rect.bottom + 72 < innerHeight ? rect.bottom + 8 : Math.max(8, rect.top - 72)) + 'px'
+    host.style.left = Math.max(8, Math.min(innerWidth - 440, rect.left)) + 'px'
+    // Prefer positioning cleanly above selection (or clear Gemini Neon's native "Ask Gemini" pill below)
+    host.style.top = (rect.top > 68 ? rect.top - 58 : Math.min(innerHeight - 68, rect.bottom + 48)) + 'px'
     const signature = fingerprint(turn)
 
     const input = document.createElement('input')
@@ -307,23 +417,31 @@
     }, input)
   }
 
-  document.addEventListener('mouseup', e => {
+  function onMouseUp(e) {
+    if (!isAlive()) return
     if (!e.isTrusted || e.button !== 0) return
     if (bubble && e.composedPath().includes(bubble)) return
     setTimeout(offer, 0)
-  })
-  document.addEventListener('keyup', e => {
+  }
+  function onKeyUp(e) {
+    if (!isAlive()) return
     if (bubble && e.composedPath().includes(bubble)) return
     if (e.key === 'Escape') bubble?.remove()
     else if (e.shiftKey) offer()
-  })
-  window.addEventListener('scroll', () => {
+  }
+  function onScroll() {
+    if (!isAlive()) return
     if (!bubbleFocused) bubble?.remove()
-  }, true)
+  }
+
+  document.addEventListener('mouseup', onMouseUp)
+  document.addEventListener('keyup', onKeyUp)
+  window.addEventListener('scroll', onScroll, true)
 
   async function wait(read, timeout = 15000) {
     const end = Date.now() + timeout
     while (Date.now() < end) {
+      if (!isAlive()) throw Error('扩展已更新')
       const result = await read()
       if (result) return result
       await pause(200)
@@ -333,8 +451,28 @@
 
   function findEditor() {
     return document.querySelector(
-      'rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"][role="textbox"], div.ql-editor[contenteditable="true"]'
+      'rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"][role="textbox"], div.ql-editor[contenteditable="true"], [contenteditable="true"][aria-label*="Ask Gemini" i], [contenteditable="true"][role="textbox"]'
     )
+  }
+
+  function findMoreOptionsButton(turn) {
+    const direct = turn.querySelector(
+      '[data-test-id="more-menu-button"] button, button[data-test-id="more-menu-button"], button[aria-label="Show more options"], button[aria-label="More options"], button[aria-label*="more options" i], button[aria-label*="更多选项"], button[aria-label="更多"], button[aria-label*="顯示更多"]'
+    )
+    if (direct) return direct
+    const icon = turn.querySelector('mat-icon[fonticon="more_vert"], mat-icon[data-mat-icon-name="more_vert"]')
+    return icon?.closest('button') || null
+  }
+
+  function findBranchMenuItem() {
+    const byId = [...document.querySelectorAll('[data-test-id="branch-button"]')].filter(x => x.getClientRects().length)
+    if (byId.length === 1) return byId[0]
+    const candidates = [...document.querySelectorAll('[role="menuitem"], mat-menu-item, gem-menu-item, .cdk-overlay-container button')].filter(el =>
+      el.getClientRects().length > 0 &&
+      (/branch in new chat|在新对话中创建分支|在新對話中建立分支|创建分支|分叉对话/i.test(normalize(el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')) ||
+       el.querySelector?.('mat-icon[fonticon="call_split"], mat-icon[data-mat-icon-name="call_split"], mat-icon[fonticon="fork_right"]'))
+    )
+    return candidates.length === 1 ? candidates[0] : null
   }
 
   function findSendButton() {
@@ -366,13 +504,15 @@
       'button.stop-button',
       'button[data-test-id="stop-button"]',
       'button[aria-label*="Stop" i]',
-      'button[aria-label*="停止"]'
+      'button[aria-label*="停止"]',
+      'button .stop-icon'
     ]
     for (const sel of stopSelectors) {
       const el = document.querySelector(sel)
-      if (el && isVisible(el)) return true
+      const target = el?.tagName === 'BUTTON' ? el : el?.closest?.('button') || el
+      if (target && isVisible(target)) return true
     }
-    const stopIcon = document.querySelector('button mat-icon[fonticon="stop"], button mat-icon[data-mat-icon-name="stop"]')
+    const stopIcon = document.querySelector('button mat-icon[fonticon="stop"], button mat-icon[data-mat-icon-name="stop"], button mat-icon[fonticon="stop_circle"]')
     if (stopIcon && isVisible(stopIcon.closest('button'))) return true
     const turns = getAnswerTurns()
     const latest = turns[turns.length - 1]
@@ -421,18 +561,17 @@
       return matches[0]
     })
     turn.scrollIntoView({block: 'center'})
-    const more = await wait(() => turn.querySelector(
-      '[data-test-id="more-menu-button"] button,button[data-test-id="more-menu-button"],button[aria-label="Show more options"],button[aria-label*="更多"]'
-    ), 3500)
+    try {
+      turn.dispatchEvent(new Event('mouseenter', {bubbles: true}))
+      turn.dispatchEvent(new Event('mouseover', {bubbles: true}))
+    } catch {}
+    const more = await wait(() => findMoreOptionsButton(turn), 4000)
     if (path() !== job.source || !more.isConnected) throw Error('原会话已变化。')
     more.click()
-    const item = await wait(() => {
-      const items = [...document.querySelectorAll('[data-test-id="branch-button"]')].filter(x => x.getClientRects().length)
-      return items.length === 1 && items[0]
-    }, 3500)
+    const item = await wait(() => findBranchMenuItem(), 4000)
     if (path() !== job.source) throw Error('原会话已变化。')
     show('正在创建原生分支…')
-    const command = item.querySelector('button') || item
+    const command = item.querySelector?.('button') || item
     command.click()
     await wait(() => isChat() && path() !== job.source && (document.querySelector('branch-info') || path() !== job.source), 25000)
     if (!await request('bind', {url: location.href})) throw Error('无法关联，请在工作台手动关联新链接。')
@@ -486,7 +625,6 @@
         : '⚡ 已自动发送 · 正在同步回答到工作台…'
     )
 
-    // In fresh-chat mode, bind the newly assigned /app/{id} URL automatically once Gemini navigates.
     let bound = job.mode !== 'fresh'
     const bindIfReady = async () => {
       if (!bound && isChat() && path() !== job.source) {
@@ -500,7 +638,7 @@
     let lastText = baseLast
     let stableSince = 0
 
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && isAlive()) {
       await pause(300)
       await bindIfReady()
       scanAndApprove()
@@ -544,6 +682,7 @@
         return true
       }
     }
+    if (!isAlive()) return true
     show('等待回答超时，可继续查看或手动采纳结论。', {
       '采纳并关闭分页': () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
       '收起': {run: () => host.remove(), alt: true}
@@ -622,6 +761,7 @@
   }
 
   chrome.runtime.onMessage.addListener((m, _sender, reply) => {
+    if (!isAlive()) return false
     if (m?.type === 'harvest') {
       reply({answer: getLatestAnswerText()})
       return false

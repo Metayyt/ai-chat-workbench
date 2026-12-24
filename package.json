@@ -1,6 +1,6 @@
 {
   "name": "ai-chat-workbench",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "private": true,

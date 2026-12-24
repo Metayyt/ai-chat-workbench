@@ -29,6 +29,23 @@ if (chrome.declarativeNetRequest?.updateSessionRules) {
   }).catch(() => {})
 }
 
+// Hot-inject fresh content script into already-open Gemini tabs on install/reload
+// so users never hit "Extension context invalidated." on long-running unrefreshed chats.
+export async function reinjectOpenGeminiTabs() {
+  if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return
+  const tabs = await chrome.tabs.query({url: 'https://gemini.google.com/*'}).catch(() => [])
+  for (const t of tabs) {
+    if (typeof t?.id === 'number') {
+      chrome.scripting.executeScript({
+        target: {tabId: t.id, allFrames: true},
+        files: ['gemini.js']
+      }).catch(() => {})
+    }
+  }
+}
+reinjectOpenGeminiTabs()
+chrome.runtime.onInstalled?.addListener(() => { reinjectOpenGeminiTabs() })
+
 const tabJobKey = tabId => 'job:' + tabId
 const embedJobKey = 'job:embed'
 const ownerKey = tabId => 'owner:' + tabId
@@ -233,7 +250,6 @@ async function handle(m, sender) {
         await session.set({[slotKey]: {...job, phase: 'forking'}})
         return {...payload, mode: job.mode}
       }
-      // Support full-document navigation after clicking native "Branch in new chat".
       if (job.phase === 'forking' && job.mode === 'native' && src.id && src.url !== n.source && !n.url) {
         n.url = validateChild(nodes, n, src.url, 'Gemini')
         n.status = job.autoSubmit ? 'answering' : 'linked'

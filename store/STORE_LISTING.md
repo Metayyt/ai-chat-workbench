@@ -1,11 +1,11 @@
-# Chrome Web Store 上架填表与发布清单（v0.2.0）
+# Chrome Web Store 上架填表与发布清单（v0.2.1）
 
 > **重要平台规则说明（Google Chrome Web Store API v2，2026-12 最新规定）**：
 > Google 已于 2026 年 12 月关闭旧版 v1 新建接口，**API v2 不支持通过命令行凭空创建首个扩展词条（First-time Create Item）**——首次上架必须在网页后台手工点一次「新增项」上传 ZIP，拿到 Google 分配的 `Extension ID` 后，后续所有版本升级即可用仓库内置的 `scripts/publish_cws.py` 一行命令自动上传发布。
 
 ## 一、上传文件与素材（已全部就绪，位于同目录）
 
-1. **扩展安装包（ZIP 根目录直接含 `manifest.json`）**：`ai-chat-workbench-0.2.0.zip`
+1. **扩展安装包（ZIP 根目录直接含 `manifest.json`）**：`ai-chat-workbench-0.2.1.zip`
 2. **商店截图（1280×800，24 位无透明通道 RGB PNG，符合商店强制像素与色彩格式要求）**：
    - `screenshot-1-branch-workflow-1280x800.png`
    - `screenshot-2-automation-permissions-1280x800.png`
@@ -46,6 +46,10 @@
   ```text
   Required to store user-captured text quotes, canonical conversation links, research notes, prompt snippets, and user preferences locally on the user's device via chrome.storage.local and chrome.storage.session. No data is transmitted externally.
   ```
+- **`scripting` 权限理由**：
+  ```text
+  Used solely on extension install or update to re-inject the bundled gemini.js content script into already-open https://gemini.google.com/* tabs so users do not encounter 'Extension context invalidated' errors during active chats.
+  ```
 - **`declarativeNetRequest` 权限理由**：
   ```text
   Used solely for a session-scoped modifyHeaders rule restricted to initiatorDomains: [chrome.runtime.id] on https://gemini.google.com/* sub_frame responses, allowing users who opt into the Side Panel split-view mode to view their branched Gemini chat inside the extension's own Side Panel without affecting any third-party websites.
@@ -65,11 +69,11 @@
 ## 四、首次在后台提交（约 3 分钟）与后续一行命令自动发版
 
 1. 打开 [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole)（若首次注册开发者账号，Google 会收取一次性 \$5 注册费；需开启 Google 账号两步验证）。
-2. 点击右上角 **「新增项 (Add new item)」**，拖入 `ai-chat-workbench-0.2.0.zip`。
+2. 点击右上角 **「新增项 (Add new item)」**，拖入 `ai-chat-workbench-0.2.1.zip`。
 3. 按上面第二节、第三节粘贴文案、上传 2 张 `1280×800` 截图与 1 张 `440×280` 宣传图，点击 **「提交审核 (Submit for review)」**。
 4. 记下后台生成的 **Publisher ID**（Account Settings → Publisher ID）与 **Extension ID**（32 位小写字母），后续版本升级直接运行：
    ```sh
    CWS_PUBLISHER_ID="..." CWS_EXTENSION_ID="..." \
    CWS_CLIENT_ID="..." CWS_CLIENT_SECRET="..." CWS_REFRESH_TOKEN="..." \
-   python3 scripts/publish_cws.py --zip dist/ai-chat-workbench-0.2.0.zip --publish
+   python3 scripts/publish_cws.py --zip dist/ai-chat-workbench-0.2.1.zip --publish
    ```

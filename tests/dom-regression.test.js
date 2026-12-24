@@ -302,8 +302,10 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     runtime: {
       id: 'acwe2e',
       getURL: p => `chrome-extension://acwe2e/${p}`,
-      onMessage: {addListener: fn => msgListeners.push(fn)}
+      onMessage: {addListener: fn => msgListeners.push(fn)},
+      onInstalled: {addListener: () => {}}
     },
+    scripting: {executeScript: async () => {}},
     sidePanel: {setPanelBehavior: () => {}, open: async () => {}},
     declarativeNetRequest: {updateSessionRules: async () => {}},
     storage: {
@@ -467,6 +469,7 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
   const intervals = []
   const tabChrome = {
     runtime: {
+      id: 'acwe2e',
       sendMessage: msg => sendFromTab(branchTabId, msg),
       onMessage: {addListener: () => {}}
     },
@@ -526,6 +529,36 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(finalNode.status, 'done')
     assert.match(finalNode.note, /edinet\.json/)
     assert.equal(stores.local.stats.approvedCount, 2)
+
+    // Verify hot-reload takeover purges orphaned v0.1.0 "Extension context invalidated." bar without refreshing tab
+    const orphanV010 = doc.createElement('div')
+    orphanV010.style.cssText = 'all:initial;position:fixed;z-index:2147483647;max-width:calc(100vw - 24px)'
+    orphanV010.textContent = 'Extension context invalidated.'
+    doc.documentElement.append(orphanV010)
+    assert.equal(orphanV010.isConnected, true)
+
+    vm.runInNewContext(geminiCode, {
+      window: win,
+      document: doc,
+      location: locationObj,
+      chrome: tabChrome,
+      crypto,
+      TextEncoder,
+      MutationObserver: class { observe() {} disconnect() {} },
+      InputEvent: class {},
+      KeyboardEvent: class {},
+      Event: class {},
+      getComputedStyle: el => el.style,
+      getSelection: win.getSelection,
+      innerWidth: 1280,
+      innerHeight: 800,
+      navigator: {clipboard: {writeText: async () => {}}},
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
+      clearInterval
+    })
+    assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
   } finally {
     intervals.forEach(clearInterval)
   }
