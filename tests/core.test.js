@@ -4,7 +4,9 @@ import {readFileSync, readdirSync} from 'node:fs'
 import {
   branch, route, pageUrl, compose, flatten, packet, markdown, validateChild,
   normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken,
-  cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle, isGenericPlaceholderTitle
+  cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle, isGenericPlaceholderTitle,
+  sameConversationTarget, parseDurationMs, extractAgentScheduleDirectives,
+  createScheduleTask, formatWakePrompt, AGENT_SCHEDULE_PROTOCOL_HINT
 } from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
@@ -51,6 +53,84 @@ test('Gemini Notebook, Notebook sub-chat, Gem, and notebook.google.com addresses
   assert.equal(gemChat.kind, 'gem-chat')
   assert.equal(gemChat.isWorkspace, false)
   assert.equal(gemChat.id, 'c-88')
+})
+
+test('sameConversationTarget matches /u/0 and root conversation URLs while isolating other threads & accounts', () => {
+  assert.equal(
+    sameConversationTarget('https://gemini.google.com/app/2e86e4bb386faa8e', 'https://gemini.google.com/u/0/app/2e86e4bb386faa8e?hl=en-GB#end'),
+    true
+  )
+  assert.equal(
+    sameConversationTarget('https://gemini.google.com/app/2e86e4bb386faa8e', 'https://gemini.google.com/u/1/app/2e86e4bb386faa8e'),
+    false
+  )
+  assert.equal(
+    sameConversationTarget('https://gemini.google.com/app/2e86e4bb386faa8e', 'https://gemini.google.com/app/other-thread'),
+    false
+  )
+  assert.equal(
+    sameConversationTarget('https://gemini.google.com/app', 'https://gemini.google.com/app'),
+    false
+  )
+})
+
+test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inline directives while ignoring protocol hint templates', () => {
+  const now = 1_700_000_000_000
+  assert.equal(parseDurationMs('10s'), 10000)
+  assert.equal(parseDurationMs('3m'), 180000)
+  assert.equal(parseDurationMs('1.5h'), 5400000)
+  assert.equal(parseDurationMs('15秒'), 15000)
+  assert.equal(parseDurationMs('2分钟'), 120000)
+
+  // Must NEVER trigger on our own protocol hint example
+  assert.deepEqual(extractAgentScheduleDirectives(AGENT_SCHEDULE_PROTOCOL_HINT, now), [])
+
+  // 1. Fenced acw-schedule code block
+  const d1 = extractAgentScheduleDirectives(
+    '好的，我 3 分钟后回来检查。\n```acw-schedule\n{"delay":"3m","prompt":"检查 @qrt-c 合并进度并继续"}\n```',
+    now
+  )
+  assert.equal(d1.length, 1)
+  assert.equal(d1[0].action, 'create')
+  assert.equal(d1[0].delayMs, 180000)
+  assert.equal(d1[0].runAt, now + 180000)
+  assert.equal(d1[0].prompt, '检查 @qrt-c 合并进度并继续')
+  assert.equal(d1[0].maxRuns, 1)
+
+  // 2. Rendered Gemini DOM code-block where Markdown backticks were stripped and "Copy code" button text is adjacent
+  const d2 = extractAgentScheduleDirectives(
+    '正在后台编译...\nacw-schedule\nCopy code\n{"delay": "30s", "every": "2m", "repeat": 4, "prompt": "轮询 epoch 43 收据状态"}',
+    now
+  )
+  assert.equal(d2.length, 1)
+  assert.equal(d2[0].delayMs, 30000)
+  assert.equal(d2[0].intervalMs, 120000)
+  assert.equal(d2[0].maxRuns, 4)
+
+  // 3. Inline bracketed tag + cancel directive
+  const d3 = extractAgentScheduleDirectives('[ACW_SCHEDULE: delay=45s | prompt=核查交易网关健康检查]', now)
+  assert.equal(d3.length, 1)
+  assert.equal(d3[0].delayMs, 45000)
+  assert.equal(d3[0].prompt, '核查交易网关健康检查')
+
+  const dCancel = extractAgentScheduleDirectives('[ACW_SCHEDULE: action=cancel]', now)
+  assert.equal(dCancel.length, 1)
+  assert.equal(dCancel[0].action, 'cancel')
+
+  // 4. Task creation & wake prompt formatting
+  const task = createScheduleTask({
+    targetUrl: 'https://gemini.google.com/u/0/app/2e86e4bb386faa8e?hl=en-GB',
+    chatTitle: '量化平台架构优化 - Google Gemini',
+    delayMs: 10000,
+    prompt: '检查 @qrt-c 收口状态',
+    origin: 'agent'
+  }, now, 'sched-1')
+  assert.equal(task.targetUrl, 'https://gemini.google.com/u/0/app/2e86e4bb386faa8e')
+  assert.equal(task.targetId, '2e86e4bb386faa8e')
+  assert.equal(task.chatTitle, '量化平台架构优化')
+  assert.equal(task.origin, 'agent')
+  assert.match(formatWakePrompt(task), /\[⏰ 定时任务唤起\] 检查 @qrt-c 收口状态/)
+  assert.throws(() => createScheduleTask({targetUrl: 'https://gemini.google.com/app', prompt: 'x'}), /具体/)
 })
 
 test('deny other origins, credentials, ports and unsupported routes', () => {
@@ -201,7 +281,7 @@ test('extension capabilities and destinations are closed by default', () => {
     'https://notebook.google.com/*',
     'https://notebooklm.google.com/*'
   ])
-  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest', 'scripting'])
+  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest', 'scripting', 'alarms'])
   assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/)
   assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/gemini\.google\.com https:\/\/notebook\.google\.com https:\/\/notebooklm\.google\.com/)
   for (const file of readdirSync('extension').filter(x => /\.(js|html)$/.test(x))) {

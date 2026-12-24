@@ -25,11 +25,13 @@ function createChromeMock() {
   const tabs = new Map([
     [1, {id: 1, windowId: 100, index: 0, active: true, url: 'https://gemini.google.com/app/parent'}]
   ])
+  const alarms = new Map()
   const removedTabs = []
   const createdWindows = []
   const dnrRules = []
   const injectedScripts = []
-  const listeners = {onMessage: [], onRemoved: [], onInstalled: []}
+  const sentTabMessages = []
+  const listeners = {onMessage: [], onRemoved: [], onInstalled: [], onAlarm: []}
 
   const chrome = {
     runtime: {
@@ -37,6 +39,11 @@ function createChromeMock() {
       getURL: p => `chrome-extension://acwtestextensionid/${p}`,
       onMessage: {addListener: fn => listeners.onMessage.push(fn)},
       onInstalled: {addListener: fn => listeners.onInstalled.push(fn)}
+    },
+    alarms: {
+      create: (name, info) => { alarms.set(name, {name, ...info}) },
+      clear: async name => { const had = alarms.delete(name); return had },
+      onAlarm: {addListener: fn => listeners.onAlarm.push(fn)}
     },
     scripting: {
       executeScript: async spec => { injectedScripts.push(spec) }
@@ -54,6 +61,7 @@ function createChromeMock() {
     },
     windows: {
       get: async id => ({id, left: 0, top: 0, width: 1440, height: 900}),
+      getLastFocused: async () => ({id: 100}),
       create: async opts => {
         createdWindows.push(opts)
         const id = ++nextTabId
@@ -68,7 +76,7 @@ function createChromeMock() {
         if (!tabs.has(id)) throw Error('No tab')
         return structuredClone(tabs.get(id))
       },
-      query: async ({windowId, active}) => {
+      query: async ({windowId, active} = {}) => {
         return [...tabs.values()].filter(t =>
           (windowId === undefined || t.windowId === windowId) &&
           (active === undefined || t.active === active)
@@ -103,7 +111,11 @@ function createChromeMock() {
         tabs.delete(id)
         for (const fn of listeners.onRemoved) await fn(id)
       },
-      sendMessage: async () => ({answer: '手动采纳的后台结论'})
+      sendMessage: async (tabId, msg) => {
+        sentTabMessages.push({tabId, msg})
+        if (msg?.type === 'executeWake') return {accepted: true}
+        return {answer: '手动采纳的后台结论'}
+      }
     }
   }
 
@@ -116,7 +128,12 @@ function createChromeMock() {
     })
   }
 
-  return {chrome, stores, tabs, removedTabs, createdWindows, dnrRules, injectedScripts, dispatch}
+  async function fireAlarm(name = 'acw-sched-next') {
+    for (const fn of listeners.onAlarm) fn({name})
+    await new Promise(r => setTimeout(r, 40))
+  }
+
+  return {chrome, stores, tabs, alarms, removedTabs, createdWindows, dnrRules, injectedScripts, sentTabMessages, dispatch, fireAlarm}
 }
 
 test('worker opens branches in same-window Chrome tab (never popup), syncs answer, and auto-closes tab', async () => {
@@ -124,7 +141,6 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   globalThis.chrome = env.chrome
   await import('../extension/worker.js?case=1')
 
-  // Verify DNR rule scopes iframe header removal strictly to extension initiatorId.
   assert.equal(env.dnrRules.length, 1)
   assert.deepEqual(env.dnrRules[0].addRules[0].condition.initiatorDomains, ['acwtestextensionid'])
   assert.equal(env.injectedScripts.length, 1, 'Worker hot-injects gemini.js into open Gemini tabs on reload')
@@ -139,7 +155,6 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
     tab: env.tabs.get(1)
   }
 
-  // 1-click inline quick-ask from selection bubble (capture + launch: true)
   const cap = await env.dispatch({
     type: 'capture',
     parentTitle: 'Quant Platform Operations',
@@ -158,7 +173,6 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   assert.equal(branchTab.index, 1, 'Branch tab sits immediately right of parent tab')
   assert.equal(branchTab.url, 'https://gemini.google.com/app/parent')
 
-  // Content script in branch tab says hello
   const branchSender = {frameId: 0, url: branchTab.url, tab: branchTab}
   const job = await env.dispatch({type: 'hello'}, branchSender)
   assert.equal(job.mode, 'native')
@@ -167,17 +181,14 @@ test('worker opens branches in same-window Chrome tab (never popup), syncs answe
   assert.match(job.draft, /edinet 的 key 在哪里找？/)
   assert.equal(job.chatTitle, '[分支·Quant Platfo] edinet 的 key 在哪里找？')
 
-  // Native fork navigates branch tab to /app/child-branch and binds
   await env.chrome.tabs.update(cap.tabId, {url: 'https://gemini.google.com/app/child-branch'})
   const boundSender = {frameId: 0, url: 'https://gemini.google.com/app/child-branch', tab: env.tabs.get(cap.tabId)}
   const bound = await env.dispatch({type: 'bind', url: 'https://gemini.google.com/app/child-branch'}, boundSender)
   assert.equal(bound, true)
 
-  // Auto-approver records an auto-allowed Taonex permission card
   const stat = await env.dispatch({type: 'approved', label: '始终允许'}, boundSender)
   assert.equal(stat.approvedCount, 1)
 
-  // Answer completes -> conclusion saved into node.note AND temporary branch tab auto-closed, focus returned to tab 1!
   await env.dispatch({
     type: 'complete',
     id: cap.id,
@@ -199,7 +210,6 @@ test('worker supports Side Panel embedded split mode without opening any tab or 
   globalThis.chrome = env.chrome
   await import('../extension/worker.js?case=2')
 
-  // Default v0.3.0 mode is already 'embed' (even migrating legacy openMode:'tab' when settingsVersion < 3!)
   const parentSender = {frameId: 0, url: 'https://gemini.google.com/app/parent', tab: env.tabs.get(1)}
   const cap = await env.dispatch({
     type: 'capture',
@@ -215,7 +225,6 @@ test('worker supports Side Panel embedded split mode without opening any tab or 
   assert.equal(env.tabs.size, 1, 'No extra browser tabs opened in embed split mode')
   assert.equal(env.createdWindows.length, 0, 'No popup windows opened in embed split mode')
 
-  // Subframe inside Side Panel interacts with worker
   const iframeSender = {
     frameId: 3,
     url: 'https://gemini.google.com/app/parent',
@@ -243,4 +252,82 @@ test('worker supports Side Panel embedded split mode without opening any tab or 
   const savedNode = env.stores.local.nodes.find(n => n.id === cap.id)
   assert.equal(savedNode.url, 'https://gemini.google.com/app/embed-child')
   assert.match(savedNode.note, /155,992/)
+})
+
+test('worker scheduled wake-up engine: Agent registers recurring alarm, user navigates to GitHub, alarm re-opens exact conversation & delivers both runs', async () => {
+  const env = createChromeMock()
+  globalThis.chrome = env.chrome
+  env.tabs.get(1).url = 'https://gemini.google.com/app/taoquant-ops'
+  await import('../extension/worker.js?case=3')
+
+  const convSender = {frameId: 0, url: 'https://gemini.google.com/app/taoquant-ops', tab: env.tabs.get(1)}
+  const directive = {
+    action: 'create',
+    title: '轮询 Worker-C 合并进度',
+    prompt: '检查 @qrt-c PR 是否已合并并汇报',
+    runAt: Date.now() + 90000,
+    delayMs: 90000,
+    intervalMs: 120000,
+    maxRuns: 2,
+    rawSignature: '{"delay":"90s","every":"2m","repeat":2,"prompt":"检查 @qrt-c PR 是否已合并并汇报"}'
+  }
+
+  // 1. Agent registers scheduled task
+  const reg = await env.dispatch({
+    type: 'registerAgentSchedule',
+    directive,
+    targetUrl: 'https://gemini.google.com/app/taoquant-ops',
+    chatTitle: 'TaoQuant 平台运维'
+  }, convSender)
+  assert.ok(reg.created)
+  assert.equal(reg.created.origin, 'agent')
+  assert.equal(reg.created.maxRuns, 2)
+  assert.ok(env.alarms.has('acw-sched-next'), 'MV3 chrome.alarms registered for due timestamp')
+
+  // Duplicate directive on page refresh must be ignored
+  const dup = await env.dispatch({
+    type: 'registerAgentSchedule',
+    directive,
+    targetUrl: 'https://gemini.google.com/app/taoquant-ops'
+  }, convSender)
+  assert.equal(dup.duplicate, true)
+
+  // 2. User navigates Tab 1 away to GitHub (like fecb8162.jpeg) and time advances past nextRunAt!
+  await env.chrome.tabs.update(1, {url: 'https://github.com/ResearchNodeFlow/thesis-flow/settings/access'})
+  env.stores.local.schedules[0].nextRunAt = Date.now() - 10
+  await env.fireAlarm('acw-sched-next')
+
+  // Worker must NOT disturb GitHub tab 1; it opens a new tab directly to /app/taoquant-ops!
+  assert.equal(env.tabs.get(1).url, 'https://github.com/ResearchNodeFlow/thesis-flow/settings/access')
+  const reopenedTab = [...env.tabs.values()].find(t => t.url === 'https://gemini.google.com/app/taoquant-ops')
+  assert.ok(reopenedTab, 'Worker automatically re-opened bound conversation tab /app/taoquant-ops')
+
+  // Content script on reopened /u/0/app/taoquant-ops checks pending wake ticket & confirms delivery 1/2
+  const reopenedSender = {
+    frameId: 0,
+    url: 'https://gemini.google.com/u/0/app/taoquant-ops',
+    tab: {...reopenedTab, url: 'https://gemini.google.com/u/0/app/taoquant-ops'}
+  }
+  const ticket1 = await env.dispatch({type: 'checkPendingWake'}, reopenedSender)
+  assert.ok(ticket1)
+  assert.equal(ticket1.runNumber, 1)
+  assert.match(ticket1.prompt, /第 1\/2 次.*检查 @qrt-c PR/)
+
+  const afterRun1 = await env.dispatch({type: 'scheduleDelivered', taskId: reg.created.id}, reopenedSender)
+  assert.equal(afterRun1.runCount, 1)
+  assert.equal(afterRun1.status, 'scheduled', 'Task re-armed for run 2/2')
+
+  // 3. Run 2/2 fires while /u/0/app/taoquant-ops is ALREADY open (existing-tab direct wake!)
+  await env.chrome.tabs.update(reopenedTab.id, {url: 'https://gemini.google.com/u/0/app/taoquant-ops', active: false})
+  env.stores.local.schedules[0].nextRunAt = Date.now() - 10
+  await env.fireAlarm('acw-sched-next')
+
+  const wakeMsg = env.sentTabMessages.find(x => x.tabId === reopenedTab.id && x.msg?.type === 'executeWake')
+  assert.ok(wakeMsg, 'Worker sent executeWake directly to existing /u/0/app/taoquant-ops tab without creating extra tabs')
+  assert.equal(wakeMsg.msg.ticket.runNumber, 2)
+
+  const afterRun2 = await env.dispatch({type: 'scheduleDelivered', taskId: reg.created.id}, reopenedSender)
+  assert.equal(afterRun2.runCount, 2)
+  assert.equal(afterRun2.status, 'done', 'Recurring task transitions cleanly to done after 2/2 runs')
+  assert.equal(env.alarms.has('acw-sched-next'), false, 'Next alarm cleared once all runs complete')
 })

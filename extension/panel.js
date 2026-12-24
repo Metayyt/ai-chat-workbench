@@ -1,18 +1,20 @@
 import {
   route, flatten, merge, compose, markdown, packet,
-  normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle, cleanParentTitle
+  normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle, cleanParentTitle,
+  parseDurationMs, AGENT_SCHEDULE_PROTOCOL_HINT
 } from './core.js'
 
 const $ = id => document.getElementById(id)
 const {local, session} = chrome.storage
 const windowId = (await chrome.windows.getCurrent()).id
 const key = 'focus:' + windowId
-let nodes = [], library = [], notebooks = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
+let nodes = [], library = [], notebooks = [], schedules = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
 let activeBranchTabs = {}
 let activeTab = 'tree'
 let activeEmbedNodeId = ''
 let currentEmbedUrl = ''
 let lastEmbedSeq = -1
+let boundConvTitle = ''
 
 const current = () => nodes.find(x => x.id === selected)
 const fields = ['title', 'question', 'context', 'note', 'project']
@@ -44,14 +46,20 @@ function switchTab(which) {
   $('mainWrap').hidden = isChat
   $('embedBox').classList.toggle('offscreen', !isChat)
   $('tree').hidden = which !== 'tree'
+  $('schedPane').hidden = which !== 'sched'
   $('lib').hidden = which !== 'lib'
   $('settingsPane').hidden = which !== 'set'
   $('treeTab').ariaPressed = String(which === 'tree')
   $('chatTab').ariaPressed = String(isChat)
+  $('schedTab').ariaPressed = String(which === 'sched')
   $('libTab').ariaPressed = String(which === 'lib')
   $('setTab').ariaPressed = String(which === 'set')
   if (isChat && !notebooks.length) {
     discoverNotebooksFromTabs(false).catch(() => {})
+  }
+  if (which === 'sched') {
+    refreshActiveConversationBinding(false).catch(() => {})
+    renderSchedulesUI()
   }
 }
 
@@ -89,6 +97,174 @@ function updateChatNamePreview(n) {
   $('chatNamePreview').textContent = '重命名为 ' + preview
 }
 
+// ============================================================================
+// Scheduled Tasks UI & Live Countdown
+// ============================================================================
+function formatCountdown(nextRunAt, status) {
+  if (status === 'running') return '⚡ 正在定位并注入唤起…'
+  if (status === 'paused') return '已暂停'
+  if (status === 'done') return '已完成 ✓'
+  if (status === 'cancelled') return '已取消'
+  const diff = Math.max(0, Number(nextRunAt || 0) - Date.now())
+  const sec = Math.ceil(diff / 1000)
+  if (sec <= 0) return '即将唤起…'
+  if (sec < 60) return `${sec} 秒后唤起`
+  const min = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (min < 60) return `${min} 分 ${String(remSec).padStart(2, '0')} 秒后`
+  const hr = Math.floor(min / 60)
+  return `${hr} 小时 ${min % 60} 分后`
+}
+
+async function refreshActiveConversationBinding(announce = false) {
+  const active = await send('getActiveConversation').catch(() => null)
+  if (active?.url && route(active.url)?.id) {
+    $('schedTargetUrl').value = active.url
+    boundConvTitle = active.title || '当前 Gemini 对话'
+    $('schedBoundBadge').textContent = `已绑定对话：${boundConvTitle}`
+    if (announce) toast(`已绑定「${boundConvTitle}」`)
+    return
+  }
+  if (currentEmbedUrl && route(currentEmbedUrl)?.id) {
+    $('schedTargetUrl').value = currentEmbedUrl
+    boundConvTitle = $('embedTitle').textContent || '当前侧边对话'
+    $('schedBoundBadge').textContent = `已绑定侧边对话：${boundConvTitle}`
+    return
+  }
+  if (!$('schedTargetUrl').value) {
+    $('schedBoundBadge').textContent = '请先打开一个具体的 Gemini 对话（或粘贴会话链接）'
+  }
+}
+
+function renderSchedulesUI() {
+  const activeCount = schedules.filter(s => s.status === 'scheduled' || s.status === 'running').length
+  $('schedCount').hidden = activeCount === 0
+  $('schedCount').textContent = String(activeCount)
+
+  const box = $('schedList')
+  box.replaceChildren()
+  $('schedEmpty').hidden = schedules.length > 0
+
+  for (const s of schedules) {
+    const item = element('article', '')
+    item.className = 'schedItem'
+    item.dataset.scheduleId = s.id
+
+    const head = element('div', '')
+    head.className = 'schedHead'
+
+    const badge = element('span', s.origin === 'agent' ? '🤖 Gemini 自设' : '⏰ 定时唤起')
+    badge.className = 'schedBadge' + (s.origin === 'agent' ? ' agent' : '') + ((s.status === 'done' || s.status === 'cancelled') ? ' done' : '')
+
+    const runMeta = element('span', s.maxRuns > 1 ? `进度 ${s.runCount || 0}/${s.maxRuns}` : (s.runCount ? '已执行 1/1' : '单次'))
+    runMeta.style.cssText = 'font-size:11px;color:#64748b'
+
+    const cd = element('span', formatCountdown(s.nextRunAt, s.status))
+    cd.className = 'schedCountdown'
+    cd.dataset.nextRunAt = String(s.nextRunAt || 0)
+    cd.dataset.status = s.status
+
+    head.append(badge, runMeta, cd)
+
+    const chatLine = element('div', `绑定对话：${s.chatTitle || 'Gemini 对话'} (${s.targetId || ''})`)
+    chatLine.className = 'schedChatLink'
+
+    const body = element('div', s.prompt)
+    body.className = 'schedPromptPreview'
+
+    const actions = element('div', '')
+    actions.className = 'schedActions'
+
+    const fireNowBtn = element('button', '⚡ 立即唤起')
+    fireNowBtn.onclick = async () => {
+      fireNowBtn.disabled = true
+      try {
+        await send('triggerScheduleNow', {scheduleId: s.id})
+        toast('已立即定位对话并触发注入唤起')
+      } catch (e) { toast(e.message) }
+      finally { fireNowBtn.disabled = false }
+    }
+
+    const focusBtn = element('button', '定位对话 ↗')
+    focusBtn.onclick = async () => {
+      const res = await send('focusScheduleConversation', {scheduleId: s.id})
+      if (res?.embedUrl) showEmbed(res.embedUrl, '', true, s.chatTitle || '', false)
+    }
+
+    actions.append(fireNowBtn, focusBtn)
+
+    if (s.status === 'scheduled' || s.status === 'paused' || s.status === 'running') {
+      const pauseBtn = element('button', s.status === 'paused' ? '恢复' : '暂停')
+      pauseBtn.onclick = async () => {
+        await send('toggleSchedulePause', {scheduleId: s.id})
+      }
+      actions.append(pauseBtn)
+    }
+
+    const delBtn = element('button', '删除')
+    delBtn.className = 'ghostBtn danger'
+    delBtn.style.marginLeft = 'auto'
+    delBtn.onclick = async () => {
+      await send('deleteSchedule', {scheduleId: s.id})
+    }
+    actions.append(delBtn)
+
+    item.append(head, chatLine, body, actions)
+    box.append(item)
+  }
+}
+
+setInterval(() => {
+  if (activeTab !== 'sched') return
+  for (const el of document.querySelectorAll('.schedCountdown')) {
+    el.textContent = formatCountdown(Number(el.dataset.nextRunAt || 0), el.dataset.status || '')
+  }
+}, 1000)
+
+for (const btn of document.querySelectorAll('#delayPresets button')) {
+  btn.onclick = () => {
+    $('schedDelay').value = btn.dataset.delay
+    for (const b of document.querySelectorAll('#delayPresets button')) {
+      b.classList.toggle('activeChip', b === btn)
+    }
+  }
+}
+
+on('bindActiveConv', () => refreshActiveConversationBinding(true))
+on('injectAgentProto', async () => {
+  await send('injectProtocolToActive', {text: AGENT_SCHEDULE_PROTOCOL_HINT, autoSend: false})
+  toast('已注入协议到 Gemini 输入框，直接输入你的定时要求发送即可')
+})
+on('copyAgentProto', async () => {
+  await navigator.clipboard.writeText(AGENT_SCHEDULE_PROTOCOL_HINT)
+  toast('已复制 Agent 定时自唤起协议')
+})
+on('createScheduleBtn', async () => {
+  let targetUrl = $('schedTargetUrl').value.trim()
+  if (!targetUrl) {
+    await refreshActiveConversationBinding(false)
+    targetUrl = $('schedTargetUrl').value.trim()
+  }
+  const delayMs = parseDurationMs($('schedDelay').value.trim())
+  if (!delayMs) throw Error('请输入有效的延迟时间（例如 10s、3m、1h）')
+  const maxRuns = Number($('schedRepeatMode').value) || 1
+  const prompt = $('schedPrompt').value.trim()
+  if (!prompt) throw Error('请输入到点要自动发送给该对话的任务内容')
+
+  await send('createSchedule', {
+    spec: {
+      targetUrl,
+      chatTitle: boundConvTitle,
+      delayMs,
+      intervalMs: maxRuns > 1 ? Math.max(5000, delayMs) : 0,
+      maxRuns,
+      prompt
+    }
+  })
+  $('schedPrompt').value = ''
+  toast('定时任务已创建，到点将自动定位该对话并注入唤起')
+})
+
 function renderNotebooksUI() {
   const selectEl = $('quickSwitch')
   const grid = $('emptyNbList')
@@ -98,7 +274,6 @@ function renderNotebooksUI() {
   const parsed = route(currentEmbedUrl)
   const activeNbId = parsed?.notebookId || ''
 
-  // Build compact quick-switcher options
   const optCurrent = element('option', currentEmbedUrl ? (activeNbId ? '当前 Notebook' : '⑂ 当前分支') : '选择会话…')
   optCurrent.value = '__current__'
   selectEl.append(optCurrent)
@@ -288,7 +463,6 @@ function status(n) {
   $('resume').textContent = settings.openMode === 'embed' ? '在侧栏继续对话' : '打开分支 ↗'
   $('liveTabActions').hidden = !activeBranchTabs[n.id]
   $('materialsTitle').textContent = '补充资料' + (n.context ? ` (${n.context.length})` : '')
-  // Auto-open disclosure only for brand-new drafts without conclusion yet
   $('contextFold').open = !n.url && !n.note?.trim()
 }
 
@@ -377,6 +551,7 @@ async function updateSetting(patch) {
 
 on('treeTab', () => switchTab('tree'))
 on('chatTab', () => switchTab('chat'))
+on('schedTab', () => switchTab('sched'))
 on('libTab', () => switchTab('lib'))
 on('setTab', () => switchTab('set'))
 on('goSideChat', async () => {
@@ -526,6 +701,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
   }
   if (area === 'local') {
+    if (changes.schedules) {
+      schedules = changes.schedules.newValue || []
+      renderSchedulesUI()
+    }
     if (changes.notebooks) {
       notebooks = changes.notebooks.newValue || []
       renderNotebooksUI()
@@ -566,12 +745,14 @@ const started = await send('getSettings')
 settings = normalizeSettings(started?.settings)
 stats = started?.stats || {approvedCount: 0}
 notebooks = Array.isArray(started?.notebooks) ? started.notebooks : []
+schedules = Array.isArray(started?.schedules) ? started.schedules : []
 const initData = await local.get(['nodes', 'library'])
 nodes = initData.nodes || []
 library = initData.library || []
 await refreshTrackedTabs()
 renderSettingsUI()
 renderNotebooksUI()
+renderSchedulesUI()
 select((await session.get(key))[key])
 const initialEmbed = (await session.get('embedView')).embedView
 if (initialEmbed?.url && settings.openMode === 'embed') {

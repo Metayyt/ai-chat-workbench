@@ -667,6 +667,8 @@
     syncEmbedLocationIfNeeded()
     if (isNotebookLmHost) syncNotebooksToWorker()
     else organizeGeminiSidebar()
+    syncConversationWatchState()
+    scanAgentSchedules()
     if (settings.permissionPolicy === 'off') return
     const now = Date.now()
     for (const hit of collectApprovalCandidates()) {
@@ -722,6 +724,12 @@
       }
       if (isPanelEmbed && area === 'session' && changes['job:embed']?.newValue?.phase === 'init') {
         setTimeout(checkAndRunHello, 40)
+      }
+      if (area === 'session') {
+        if ((isPanelEmbed && changes.wakeEmbed?.newValue) ||
+            Object.keys(changes).some(k => (k.startsWith('wake:') || k.startsWith('wakeTarget:')) && changes[k]?.newValue)) {
+          setTimeout(checkPendingWake, 40)
+        }
       }
     })
   }
@@ -1465,10 +1473,419 @@
     render(job.mode === 'notebook' ? 'Notebook 就绪' : native ? '分支已就绪' : '新会话就绪')
   }
 
+  // ==========================================================================
+  // Conversation-Bound Agent Scheduled Task Detector & Wake-Up Injector
+  // ==========================================================================
+  const MAX_SCHED_DELAY_MS = 30 * 24 * 60 * 60 * 1000
+  const PLACEHOLDER_PROMPTS = new Set([
+    '...',
+    '…',
+    '下一次要检查或执行的任务',
+    '到点后注入本对话让你继续执行的具体指令',
+    '在此填写到点要注入执行的任务指令'
+  ])
+  const reportedScheduleSigs = new Set()
+  const handledWakeTickets = new Set()
+  let wakeBusy = false
+  let lastLocalSendAt = 0
+  let watchedConvId = ''
+  let switchBaselineUntil = 0
+  let lastCheckedHref = ''
+  let pendingTurnText = ''
+  let pendingTurnStableSince = 0
+
+  function currentTargetId() {
+    return chatIdOfPath(location.pathname) || extractNotebookIdFromHref(location.pathname) || ''
+  }
+
+  function parseSchedDurationMs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return raw > 0 ? Math.min(MAX_SCHED_DELAY_MS, Math.max(1000, Math.round(raw * 60000))) : 0
+    }
+    if (typeof raw !== 'string') return 0
+    const m = raw.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(ms|毫秒|s|sec|secs|second|seconds|秒|m|min|mins|minute|minutes|分|分钟|分鐘|h|hr|hrs|hour|hours|小时|小時|d|day|days|天)?$/i)
+    if (!m) return 0
+    const val = Number(m[1])
+    if (!Number.isFinite(val) || val <= 0) return 0
+    const u = (m[2] || 'm').toLowerCase()
+    let mult = 60000
+    if (u === 'ms' || u === '毫秒') mult = 1
+    else if (/^(s|sec|secs|second|seconds|秒)$/.test(u)) mult = 1000
+    else if (/^(m|min|mins|minute|minutes|分|分钟|分鐘)$/.test(u)) mult = 60000
+    else if (/^(h|hr|hrs|hour|hours|小时|小時)$/.test(u)) mult = 3600000
+    else if (/^(d|day|days|天)$/.test(u)) mult = 86400000
+    return Math.min(MAX_SCHED_DELAY_MS, Math.max(1000, Math.round(val * mult)))
+  }
+
+  function parseSchedTimestampMs(raw, now) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > now) return Math.round(raw)
+    if (typeof raw !== 'string' || !raw.trim()) return 0
+    const txt = raw.trim()
+    const clock = txt.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
+    if (clock) {
+      const d = new Date(now)
+      d.setHours(Number(clock[1]), Number(clock[2]), Number(clock[3] || 0), 0)
+      if (d.getTime() <= now) d.setDate(d.getDate() + 1)
+      return d.getTime()
+    }
+    const p = Date.parse(txt)
+    return Number.isFinite(p) && p > now ? p : 0
+  }
+
+  function normalizeSchedObj(obj, sig, now) {
+    if (!obj || typeof obj !== 'object') return null
+    const act = String(obj.action || (obj.cancel ? 'cancel' : 'create')).trim().toLowerCase()
+    if (act === 'cancel' || act === 'stop' || act === 'clear') {
+      return {action: 'cancel', targetId: typeof obj.cancel === 'string' ? obj.cancel : (obj.id || 'all'), rawSignature: sig}
+    }
+    const prompt = String(obj.prompt ?? obj.task ?? obj.message ?? obj.instruction ?? '').trim().slice(0, 8000)
+    if (!prompt || PLACEHOLDER_PROMPTS.has(prompt)) return null
+
+    let delayMs = 0
+    if (obj.delayMs && Number.isFinite(Number(obj.delayMs))) delayMs = Math.min(MAX_SCHED_DELAY_MS, Math.max(1000, Math.round(Number(obj.delayMs))))
+    else if (obj.inSeconds != null && Number.isFinite(Number(obj.inSeconds))) delayMs = parseSchedDurationMs(String(obj.inSeconds) + 's')
+    else if (obj.inMinutes != null && Number.isFinite(Number(obj.inMinutes))) delayMs = parseSchedDurationMs(Number(obj.inMinutes))
+    else if (obj.delay != null || obj.in != null || obj.after != null) delayMs = parseSchedDurationMs(obj.delay ?? obj.in ?? obj.after)
+
+    let intervalMs = 0
+    if (obj.intervalMs && Number.isFinite(Number(obj.intervalMs))) intervalMs = Math.max(5000, Math.round(Number(obj.intervalMs)))
+    else if (obj.intervalMinutes != null && Number.isFinite(Number(obj.intervalMinutes)) && Number(obj.intervalMinutes) > 0) intervalMs = Math.max(5000, parseSchedDurationMs(Number(obj.intervalMinutes)))
+    else if (obj.every != null || obj.interval != null) {
+      const pe = parseSchedDurationMs(obj.every ?? obj.interval)
+      if (pe > 0) intervalMs = Math.max(5000, pe)
+    }
+
+    let runAt = parseSchedTimestampMs(obj.at ?? obj.runAt, now)
+    if (!runAt) {
+      const eff = delayMs || intervalMs
+      if (!eff) return null
+      runAt = now + eff
+    }
+    const rawMax = Number(obj.repeat ?? obj.maxRuns ?? (intervalMs > 0 ? 5 : 1))
+    const maxRuns = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(50, Math.round(rawMax)) : 1
+    const title = String(obj.title || prompt).replace(/\s+/g, ' ').trim().slice(0, 60)
+    return {
+      action: 'create',
+      title,
+      prompt,
+      runAt,
+      delayMs: Math.max(1000, runAt - now),
+      intervalMs: maxRuns > 1 ? intervalMs : 0,
+      maxRuns: intervalMs > 0 ? maxRuns : 1,
+      allowSelfReschedule: obj.allowSelfReschedule !== false,
+      rawSignature: sig
+    }
+  }
+
+  function extractDirectivesFromTextAndDom(turnEl) {
+    const now = Date.now()
+    const out = []
+    const seen = new Set()
+    const pushIfValid = (obj, rawSig) => {
+      const sig = String(rawSig || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      if (!sig || seen.has(sig)) return
+      const norm = normalizeSchedObj(obj, sig, now)
+      if (norm) {
+        seen.add(sig)
+        out.push(norm)
+      }
+    }
+
+    // A. Inspect rendered <code-block>, <pre>, <code> elements inside the response turn
+    for (const codeEl of (turnEl.querySelectorAll?.('code-block, pre, code') || [])) {
+      const wrapperText = normalize(codeEl.closest?.('code-block')?.innerText || codeEl.parentElement?.innerText || '')
+      const rawCode = (codeEl.innerText || codeEl.textContent || '').trim()
+      const braceStart = rawCode.indexOf('{')
+      const braceEnd = rawCode.lastIndexOf('}')
+      if (braceStart >= 0 && braceEnd > braceStart) {
+        const candidate = rawCode.slice(braceStart, braceEnd + 1)
+        const hasHeader = /\bacw[-_]schedule\b/i.test(wrapperText) || /\bacw[-_]schedule\b/i.test(codeEl.className || '')
+        if (hasHeader || /"acwSchedule"\s*:\s*true/i.test(candidate) || /"type"\s*:\s*"acw-schedule"/i.test(candidate)) {
+          try { pushIfValid(JSON.parse(candidate), candidate) } catch {}
+        }
+      }
+    }
+
+    const text = (body(turnEl).innerText || body(turnEl).textContent || '').trim()
+    if (!text) return out
+
+    // B. Fenced ```acw-schedule ... ``` or ```json {"acwSchedule": true, ...} ```
+    for (const m of text.matchAll(/```(?:acw-schedule|acw_schedule|json)?\s*\r?\n?([\s\S]*?)```/gi)) {
+      const inner = (m[1] || '').trim()
+      const isExplicit = /^```(?:acw-schedule|acw_schedule)\b/i.test(m[0])
+      if (!inner.startsWith('{')) continue
+      try {
+        const parsed = JSON.parse(inner)
+        if (!isExplicit && !parsed.acwSchedule && parsed.type !== 'acw-schedule') continue
+        pushIfValid(parsed, inner)
+      } catch {}
+    }
+
+    // C. Rendered plain text where Markdown stripped backticks
+    for (const m of text.matchAll(/(?:acw[-_]schedule(?:\s+(?:copy(?:\s+code)?|复制(?:代码)?))?\s*)?(\{[^{}]{10,2000}\})/gi)) {
+      const cand = (m[1] || '').trim()
+      const hasHeader = /^acw[-_]schedule\b/i.test(m[0].trim())
+      if (!hasHeader && !/"acwSchedule"\s*:\s*true/i.test(cand) && !/"type"\s*:\s*"acw-schedule"/i.test(cand)) continue
+      try { pushIfValid(JSON.parse(cand), cand) } catch {}
+    }
+
+    // D. Inline [ACW_SCHEDULE: delay=3m | prompt=...]
+    for (const m of text.matchAll(/\[ACW[-_]SCHEDULE\s*:\s*([^\]]+)\]/gi)) {
+      const rawBody = (m[1] || '').trim()
+      const obj = {}
+      for (const part of rawBody.split(/\s*\|\s*/)) {
+        const eq = part.indexOf('=')
+        if (eq > 0) obj[part.slice(0, eq).trim()] = part.slice(eq + 1).trim()
+      }
+      pushIfValid(obj, rawBody)
+    }
+
+    return out
+  }
+
+  function formatDelayHuman(ms) {
+    const sec = Math.max(1, Math.round(ms / 1000))
+    if (sec < 60) return `${sec} 秒`
+    const min = Math.round(sec / 60)
+    if (min < 60) return `${min} 分钟`
+    const hr = (min / 60).toFixed(1).replace(/\.0$/, '')
+    return `${hr} 小时`
+  }
+
+  function flashScheduleBadge(text) {
+    const badge = document.createElement('div')
+    if (!badge.dataset) badge.dataset = {}
+    badge.dataset.acwOwner = INSTANCE_ID
+    badge.setAttribute('data-acw-owner', INSTANCE_ID)
+    badge.style.cssText = 'all:initial;position:fixed;right:14px;bottom:52px;z-index:2147483647;font:500 12px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#ecfdf5;background:rgba(6,78,59,0.94);backdrop-filter:blur(10px);border:1px solid rgba(167,243,208,0.3);border-radius:12px;padding:7px 13px;box-shadow:0 10px 28px rgba(15,23,42,0.24);pointer-events:none;max-width:340px'
+    badge.textContent = text
+    document.documentElement.append(badge)
+    setTimeout(() => badge.remove(), 3600)
+  }
+
+  function markExistingTurnsHistorical() {
+    const cid = currentTargetId()
+    if (!cid || isGenerating()) return
+    for (const turn of getAnswerTurns()) {
+      for (const dir of extractDirectivesFromTextAndDom(turn)) {
+        const key = `${cid}::${dir.rawSignature}`
+        if (reportedScheduleSigs.has(key)) continue
+        reportedScheduleSigs.add(key)
+        request('registerAgentSchedule', {directive: dir, targetUrl: location.href, historical: true}).catch(() => {})
+      }
+    }
+  }
+
+  function syncConversationWatchState() {
+    if (location.href !== lastCheckedHref) {
+      lastCheckedHref = location.href
+      setTimeout(checkPendingWake, 60)
+    }
+    const cid = currentTargetId()
+    if (cid !== watchedConvId) {
+      const prevWasBlank = !watchedConvId
+      watchedConvId = cid
+      pendingTurnText = ''
+      pendingTurnStableSince = 0
+      if (cid && !prevWasBlank && !isGenerating() && Date.now() - lastLocalSendAt > 8000) {
+        switchBaselineUntil = Date.now() + 900
+      } else {
+        switchBaselineUntil = 0
+      }
+    }
+  }
+
+  function scanAgentSchedules() {
+    if (!isAlive()) return
+    const cid = currentTargetId()
+    if (!cid) return
+    if (isGenerating()) {
+      switchBaselineUntil = 0
+      pendingTurnStableSince = 0
+      return
+    }
+
+    const turns = getAnswerTurns()
+    if (!turns.length) return
+
+    if (switchBaselineUntil && Date.now() < switchBaselineUntil) {
+      markExistingTurnsHistorical()
+      return
+    }
+
+    const latest = turns[turns.length - 1]
+    const curText = normalize(body(latest).innerText || body(latest).textContent || '')
+    if (!curText) return
+    if (curText !== pendingTurnText) {
+      pendingTurnText = curText
+      pendingTurnStableSince = Date.now()
+      return
+    }
+    if (Date.now() - pendingTurnStableSince < 350) return
+
+    const directives = extractDirectivesFromTextAndDom(latest)
+    if (!directives.length) return
+
+    const activeNb = detectActiveNotebook()
+    const chatTitle = getCurrentChatTitle() || activeNb?.title || ''
+
+    for (const dir of directives) {
+      const key = `${cid}::${dir.rawSignature}`
+      if (reportedScheduleSigs.has(key)) continue
+      reportedScheduleSigs.add(key)
+      request('registerAgentSchedule', {
+        directive: dir,
+        targetUrl: location.href,
+        chatTitle,
+        historical: false
+      }).then(res => {
+        if (res?.created) {
+          const waitLabel = formatDelayHuman(res.created.nextRunAt - Date.now())
+          const loopLabel = res.created.maxRuns > 1 ? `（共 ${res.created.maxRuns} 次）` : ''
+          flashScheduleBadge(`⏰ Gemini 已设定定时任务：${waitLabel}后自动回到本对话唤起${loopLabel}`)
+        } else if (res?.cancelled) {
+          flashScheduleBadge(`⏰ 已按 Gemini 指令取消本对话的 ${res.cancelled} 个定时任务`)
+        }
+      }).catch(() => {})
+    }
+  }
+
+  async function executeWakeTicket(ticket) {
+    if (!ticket?.ticketId || handledWakeTickets.has(ticket.ticketId) || wakeBusy) return false
+    const cid = currentTargetId()
+    if (!cid || cid !== ticket.targetId) return false
+
+    wakeBusy = true
+    handledWakeTickets.add(ticket.ticketId)
+    const {host, show} = surface()
+    host.style.cssText += isPanelEmbed ? ';bottom:82px;right:12px;' : ';bottom:20px;right:16px;'
+
+    try {
+      show('⏰ 定时任务到点，正在定位输入框并唤起 Gemini…')
+
+      // Wait cleanly if Gemini is currently finishing another response
+      const genEnd = Date.now() + 45000
+      while (Date.now() < genEnd && isAlive() && isGenerating()) {
+        scanAndApprove()
+        await pause(300)
+      }
+
+      const editor = await wait(() => findEditor(), 15000).catch(() => null)
+      if (!editor) {
+        handledWakeTickets.delete(ticket.ticketId)
+        show('⏰ 未找到输入框，请确认当前会话可输入', {'关闭': {run: () => host.remove(), alt: true}})
+        return false
+      }
+
+      const performInjectAndSend = async () => {
+        lastLocalSendAt = Date.now()
+        const existingDraft = readEditorText(editor)
+        if (existingDraft) {
+          try { editor.replaceChildren() } catch {}
+          if ('value' in editor) editor.value = ''
+        }
+        const ok = writeDraftToEditor(editor, ticket.prompt)
+        if (!ok) {
+          show('⏰ 自动写入失败，请点击重试', {'重试发送': () => performInjectAndSend(), '✕': {run: () => host.remove(), alt: true}})
+          return false
+        }
+        await triggerSendAction(editor)
+        lastLocalSendAt = Date.now()
+        await request('scheduleDelivered', {taskId: ticket.taskId, url: location.href}).catch(() => {})
+        const stepSuffix = ticket.maxRuns > 1 ? ` (${ticket.runNumber}/${ticket.maxRuns})` : ''
+        show(`✓ 定时任务已注入并唤起 Gemini${stepSuffix}`)
+        setTimeout(() => host.remove(), 2400)
+        return true
+      }
+
+      const existing = readEditorText(editor)
+      if (existing && document.activeElement === editor) {
+        show('⏰ 定时任务已到点（检测到你正在输入草稿）', {
+          '立即覆盖并唤起': () => performInjectAndSend(),
+          '✕': {run: () => host.remove(), alt: true}
+        })
+        return true
+      }
+
+      return await performInjectAndSend()
+    } finally {
+      wakeBusy = false
+    }
+  }
+
+  function checkPendingWake() {
+    if (!isAlive() || wakeBusy) return
+    const cid = currentTargetId()
+    if (!cid) return
+    request('checkPendingWake').then(ticket => {
+      if (ticket && ticket.targetId === cid) {
+        executeWakeTicket(ticket).catch(() => {})
+      }
+    }).catch(() => {})
+  }
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      const ed = findEditor()
+      if (ed && (document.activeElement === ed || ed.contains?.(document.activeElement))) {
+        lastLocalSendAt = Date.now()
+      }
+    }
+  }, true)
+
+  document.addEventListener('click', e => {
+    const btn = e.target?.closest?.('button')
+    if (btn && btn === findSendButton()) {
+      lastLocalSendAt = Date.now()
+    }
+  }, true)
+
   chrome.runtime.onMessage.addListener((m, _sender, reply) => {
     if (!isAlive()) return false
     if (m?.type === 'harvest') {
       reply({answer: getLatestAnswerText()})
+      return false
+    }
+    if (m?.type === 'inspectConversation') {
+      const activeNb = detectActiveNotebook()
+      reply({
+        url: location.href,
+        title: getCurrentChatTitle() || activeNb?.title || '',
+        notebookUrl: activeNb?.url || '',
+        notebookTitle: activeNb?.title || ''
+      })
+      return false
+    }
+    if (m?.type === 'injectScheduleProtocol') {
+      ;(async () => {
+        const editor = await wait(() => findEditor(), 5000).catch(() => null)
+        if (!editor) {
+          reply({ok: false})
+          return
+        }
+        const cur = readEditorText(editor)
+        const combined = cur ? `${cur}\n\n${m.text || ''}` : String(m.text || '')
+        if (cur) {
+          try { editor.replaceChildren() } catch {}
+          if ('value' in editor) editor.value = ''
+        }
+        const ok = writeDraftToEditor(editor, combined)
+        if (ok && m.autoSend) {
+          lastLocalSendAt = Date.now()
+          await triggerSendAction(editor)
+        }
+        reply({ok})
+      })()
+      return true
+    }
+    if (m?.type === 'executeWake' && m.ticket) {
+      const cid = currentTargetId()
+      if (!cid || cid !== m.ticket.targetId) {
+        reply({accepted: false})
+        return false
+      }
+      reply({accepted: true})
+      executeWakeTicket(m.ticket).catch(() => {})
       return false
     }
     if (m?.type === 'scanNotebooks') {
@@ -1492,6 +1909,10 @@
     return false
   })
 
+  watchedConvId = currentTargetId()
+  lastCheckedHref = location.href
+  markExistingTurnsHistorical()
   syncEmbedLocationIfNeeded()
   checkAndRunHello()
+  checkPendingWake()
 })()

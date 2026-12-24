@@ -8,6 +8,7 @@
   <div class="seg">
     <button id="chatTab" aria-pressed="false">侧边对话<i id="liveDot" hidden></i></button>
     <button id="treeTab" aria-pressed="true">分支树</button>
+    <button id="schedTab" aria-pressed="false">定时<b id="schedCount" class="tabCount" hidden>0</b></button>
     <button id="libTab" aria-pressed="false">资料</button>
     <button id="setTab" aria-pressed="false">设置</button>
   </div>
@@ -122,6 +123,53 @@
     </section>
 
     <button id="export" class="exportBtn">导出全部记录 · Markdown</button>
+  </section>
+
+  <section id="schedPane" hidden>
+    <article class="card agentProtoCard">
+      <div class="protoHead">
+        <div>
+          <h3>让 Gemini 自己设定定时任务</h3>
+          <p class="mutedNote">向当前对话注入定时协议后，直接对 Gemini 说“10 秒后回来检查收口”，插件会自动捕获并在到点时切回原对话输入唤起。</p>
+        </div>
+      </div>
+      <div class="actionRow">
+        <button id="injectAgentProto" class="primary">注入自设闹钟协议到输入框</button>
+        <button id="copyAgentProto">复制协议</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="metaBar">
+        <h3 style="margin:0">绑定对话定时唤起</h3>
+        <button id="bindActiveConv" class="ghostBtn" style="margin-left:auto">↻ 绑定当前对话</button>
+      </div>
+      <div id="schedBoundBadge" class="boundTarget">正在检测当前打开的 Gemini 对话…</div>
+      <input id="schedTargetUrl" type="url" placeholder="https://gemini.google.com/app/…（具体会话链接）">
+      <div class="presetRow" id="delayPresets">
+        <button type="button" data-delay="10s" class="presetChip activeChip">10秒测试</button>
+        <button type="button" data-delay="1m" class="presetChip">1分钟</button>
+        <button type="button" data-delay="3m" class="presetChip">3分钟</button>
+        <button type="button" data-delay="5m" class="presetChip">5分钟</button>
+        <button type="button" data-delay="15m" class="presetChip">15分钟</button>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="schedDelay" type="text" value="10s" placeholder="延迟如 10s / 3m / 1h" aria-label="触发延迟">
+        <select id="schedRepeatMode" aria-label="执行次数">
+          <option value="1">单次唤起</option>
+          <option value="3">循环 3 次</option>
+          <option value="5">循环 5 次</option>
+          <option value="10">循环 10 次</option>
+        </select>
+      </div>
+      <textarea id="schedPrompt" maxlength="8000" placeholder="到点后自动回到该对话输入框发送的任务内容（例如：检查 @qrt-c 最新编译与收口状态，若已完成请继续下一步）…"></textarea>
+      <div class="actionRow" style="margin-top:8px;margin-bottom:0">
+        <button id="createScheduleBtn" class="primary">＋ 创建定时唤起</button>
+      </div>
+    </article>
+
+    <div id="schedEmpty" class="mutedCenter">暂无定时任务。可由 Gemini 在回复中自动设定，或在上方绑定当前对话创建。</div>
+    <div id="schedList"></div>
   </section>
 
   <section id="lib" hidden>

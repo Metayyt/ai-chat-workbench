@@ -1,6 +1,7 @@
 import {
   route, pageUrl, validateChild, branch, compose, normalizeSettings,
-  formatBranchChatTitle, cleanParentTitle, sameGeminiAccount
+  formatBranchChatTitle, cleanParentTitle, sameGeminiAccount,
+  sameConversationTarget, createScheduleTask, formatWakePrompt
 } from './core.js'
 
 const {local, session} = chrome.storage
@@ -65,10 +66,12 @@ const embedJobKey = 'job:embed'
 const ownerKey = tabId => 'owner:' + tabId
 const parentTabKey = tabId => 'parentTab:' + tabId
 const branchTabKey = nodeId => 'branchTab:' + nodeId
+const wakeTabKey = tabId => 'wake:' + tabId
+const wakeTargetKey = targetId => 'wakeTarget:' + targetId
 
 chrome.tabs.onRemoved.addListener(async id => {
   const all = await session.get(null)
-  const removeKeys = [tabJobKey(id), ownerKey(id), parentTabKey(id)]
+  const removeKeys = [tabJobKey(id), ownerKey(id), parentTabKey(id), wakeTabKey(id)]
   for (const [k, v] of Object.entries(all)) {
     if (k.startsWith('branchTab:') && v === id) removeKeys.push(k)
   }
@@ -80,7 +83,6 @@ function isFallbackNbTitle(t) {
 }
 
 function mergeNotebooks(existing = [], incoming = []) {
-  // Process existing first to keep known good titles, then upgrade from incoming without losing real names
   const byId = new Map()
   for (const item of existing) {
     const r = route(item?.url || '')
@@ -108,7 +110,6 @@ function mergeNotebooks(existing = [], incoming = []) {
         updatedAt: Date.now()
       })
     } else if (cleanTitle && !isFallbackNbTitle(cleanTitle)) {
-      // Only overwrite an existing title when incoming cleanTitle is a real non-fallback name
       prev.title = cleanTitle
       prev.url = r.notebookUrl
       prev.updatedAt = Date.now()
@@ -119,20 +120,21 @@ function mergeNotebooks(existing = [], incoming = []) {
 
 async function getSettingsAndStats() {
   await migrated
-  const {settings, stats, notebooks = []} = await local.get(['settings', 'stats', 'notebooks'])
-  // Self-heal any previously cached "Conversation with Gemini" Notebook title
+  const {settings, stats, notebooks = [], schedules = []} = await local.get(['settings', 'stats', 'notebooks', 'schedules'])
   const cleanedNb = mergeNotebooks(Array.isArray(notebooks) ? notebooks : [], [])
   return {
     settings: normalizeSettings(settings),
     stats: stats && typeof stats === 'object' ? stats : {approvedCount: 0, lastLabel: '', lastAt: 0},
-    notebooks: cleanedNb
+    notebooks: cleanedNb,
+    schedules: Array.isArray(schedules) ? schedules : []
   }
 }
 
 async function focusExistingTab(windowId, canonicalUrl) {
-  if (!windowId || !canonicalUrl || !chrome.tabs?.query) return false
-  const tabs = await chrome.tabs.query({windowId})
-  const hit = tabs.find(t => route(t.url)?.url === canonicalUrl)
+  if (!canonicalUrl || !chrome.tabs?.query) return false
+  const queryOpts = windowId ? {windowId} : {}
+  const tabs = await chrome.tabs.query(queryOpts).catch(() => [])
+  const hit = tabs.find(t => t?.url && sameConversationTarget(t.url, canonicalUrl))
   if (!hit?.id) return false
   await chrome.tabs.update(hit.id, {active: true})
   return true
@@ -299,13 +301,201 @@ function appendNote(existing, answer) {
   return (cur + '\n\n' + clean).slice(0, 24000)
 }
 
+// ============================================================================
+// Scheduled Conversation Wake-Up Engine (chrome.alarms + sub-minute precision)
+// ============================================================================
+const NEXT_ALARM_NAME = 'acw-sched-next'
+const WATCHDOG_ALARM_NAME = 'acw-sched-watchdog'
+let precisionTimer = null
+
+function clearPrecisionTimer() {
+  if (precisionTimer) {
+    clearTimeout(precisionTimer)
+    precisionTimer = null
+  }
+}
+
+async function syncScheduleAlarms() {
+  await ready
+  const {schedules = []} = await local.get('schedules')
+  const list = Array.isArray(schedules) ? schedules : []
+  const scheduled = list.filter(s => s && s.status === 'scheduled' && Number(s.nextRunAt) > 0)
+  const activeAny = list.some(s => s && (s.status === 'scheduled' || s.status === 'running'))
+
+  clearPrecisionTimer()
+
+  if (!scheduled.length) {
+    if (chrome.alarms) {
+      await chrome.alarms.clear(NEXT_ALARM_NAME).catch(() => {})
+      if (!activeAny) await chrome.alarms.clear(WATCHDOG_ALARM_NAME).catch(() => {})
+    }
+    return
+  }
+
+  const earliest = Math.min(...scheduled.map(s => Number(s.nextRunAt)))
+  const now = Date.now()
+  const delta = Math.max(0, earliest - now)
+
+  if (delta <= 65000) {
+    precisionTimer = setTimeout(() => {
+      enqueueWork(() => processDueSchedules()).catch(() => {})
+    }, delta)
+  }
+
+  if (chrome.alarms) {
+    chrome.alarms.create(NEXT_ALARM_NAME, {when: Math.max(now + 500, earliest)})
+    chrome.alarms.create(WATCHDOG_ALARM_NAME, {periodInMinutes: 1})
+  }
+}
+
+async function deliverScheduleTask(taskId) {
+  const {schedules = []} = await local.get('schedules')
+  const list = Array.isArray(schedules) ? schedules : []
+  const task = list.find(s => s.id === taskId)
+  if (!task || task.status === 'cancelled' || task.status === 'done' || task.status === 'paused') {
+    return null
+  }
+
+  const now = Date.now()
+  if (task.status === 'running' && now - (task.lastTriggeredAt || 0) < 4000) {
+    return {deliveredVia: 'already-running', task}
+  }
+
+  task.status = 'running'
+  task.lastTriggeredAt = now
+  await local.set({schedules: list})
+
+  const ticket = {
+    ticketId: `${task.id}:${now}`,
+    taskId: task.id,
+    targetUrl: task.targetUrl,
+    targetId: task.targetId,
+    chatTitle: task.chatTitle,
+    prompt: formatWakePrompt(task),
+    rawPrompt: task.prompt,
+    runNumber: (task.runCount || 0) + 1,
+    maxRuns: task.maxRuns,
+    triggeredAt: now
+  }
+
+  const tKey = wakeTargetKey(task.targetId)
+
+  if (task.surface === 'embed') {
+    const curEmbed = (await session.get('embedView')).embedView
+    const seq = ++launchSeq
+    const sameAlready = Boolean(curEmbed?.url && sameConversationTarget(curEmbed.url, task.targetUrl))
+    await session.set({
+      wakeEmbed: ticket,
+      [tKey]: ticket,
+      embedView: {
+        url: task.targetUrl,
+        nodeId: curEmbed?.nodeId || '',
+        seq,
+        ts: now,
+        forceReload: !sameAlready
+      }
+    })
+    return {deliveredVia: 'embed', ticket}
+  }
+
+  const allTabs = chrome.tabs?.query ? await chrome.tabs.query({}).catch(() => []) : []
+  const matchingTab = allTabs.find(t => t?.url && sameConversationTarget(t.url, task.targetUrl))
+
+  if (matchingTab && typeof matchingTab.id === 'number') {
+    await session.set({
+      [wakeTabKey(matchingTab.id)]: ticket,
+      [tKey]: ticket
+    })
+    if (!matchingTab.active || matchingTab.discarded) {
+      await chrome.tabs.update(matchingTab.id, {active: true}).catch(() => {})
+    }
+    const direct = chrome.tabs.sendMessage
+      ? await chrome.tabs.sendMessage(matchingTab.id, {type: 'executeWake', ticket}).catch(() => null)
+      : null
+    if (!direct?.accepted) {
+      await chrome.tabs.update(matchingTab.id, {url: task.targetUrl, active: true}).catch(() => {})
+    }
+    return {deliveredVia: 'existing-tab', tabId: matchingTab.id, ticket}
+  }
+
+  const lastWin = chrome.windows?.getLastFocused
+    ? await chrome.windows.getLastFocused().catch(() => null)
+    : null
+  const createOpts = {url: task.targetUrl, active: true}
+  if (typeof lastWin?.id === 'number') createOpts.windowId = lastWin.id
+  const created = await chrome.tabs.create(createOpts)
+  if (typeof created?.id === 'number') {
+    await session.set({
+      [wakeTabKey(created.id)]: ticket,
+      [tKey]: ticket
+    })
+  } else {
+    await session.set({[tKey]: ticket})
+  }
+  return {deliveredVia: 'new-tab', tabId: created?.id ?? null, ticket}
+}
+
+async function processDueSchedules() {
+  await ready
+  const {schedules = []} = await local.get('schedules')
+  const list = Array.isArray(schedules) ? schedules : []
+  if (!list.length) return []
+
+  const now = Date.now()
+  let mutated = false
+  for (const s of list) {
+    if (s.status === 'running' && now - (s.lastTriggeredAt || 0) > 90000) {
+      s.status = 'scheduled'
+      s.nextRunAt = now
+      mutated = true
+    }
+  }
+  if (mutated) await local.set({schedules: list})
+
+  const dueIds = list
+    .filter(s => s.status === 'scheduled' && Number(s.nextRunAt) > 0 && Number(s.nextRunAt) <= now + 120)
+    .sort((a, b) => a.nextRunAt - b.nextRunAt)
+    .map(s => s.id)
+
+  const fired = []
+  for (const id of dueIds) {
+    const res = await deliverScheduleTask(id)
+    if (res) fired.push(res)
+  }
+  await syncScheduleAlarms()
+  return fired
+}
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm?.name?.startsWith('acw-sched')) {
+      enqueueWork(() => processDueSchedules()).catch(() => {})
+    }
+  })
+}
+
+async function clearWakeTicketsForTarget(targetId, taskId = '') {
+  const all = await session.get(null)
+  const keys = []
+  for (const [k, v] of Object.entries(all)) {
+    if ((k === 'wakeEmbed' || k.startsWith('wake:') || k.startsWith('wakeTarget:')) && v) {
+      if ((taskId && v.taskId === taskId) || (!taskId && v.targetId === targetId)) {
+        keys.push(k)
+      }
+    }
+  }
+  if (keys.length) await session.remove(keys)
+}
+
 async function handle(m, sender) {
   await ready
   await migrated
-  const [{nodes = [], library = []}, {settings: cfg, stats, notebooks}] = await Promise.all([
-    local.get(['nodes', 'library']),
+  const [{nodes = [], library = [], schedules = [], seenScheduleSigs = []}, {settings: cfg, stats, notebooks}] = await Promise.all([
+    local.get(['nodes', 'library', 'schedules', 'seenScheduleSigs']),
     getSettingsAndStats()
   ])
+  const schedList = Array.isArray(schedules) ? schedules : []
+  const sigList = Array.isArray(seenScheduleSigs) ? seenScheduleSigs : []
 
   const isSubFrame = typeof sender?.frameId === 'number' && sender.frameId > 0
   const liveUrl = (isSubFrame || m?.inPanelEmbed) && m?.href && route(m.href)?.site === 'Gemini'
@@ -349,6 +539,87 @@ async function handle(m, sender) {
           status: x.status || 'linked'
         }))
       return {settings: cfg, stats, branches: branchSummaries, notebooks}
+    }
+    if (m.type === 'registerAgentSchedule') {
+      if (!src?.id || !m.directive || typeof m.directive !== 'object') return {ignored: true}
+      const sigKey = `${src.id}::${String(m.directive.rawSignature || '').slice(0, 300)}`
+      if (sigList.includes(sigKey)) return {duplicate: true}
+
+      const nextSigs = [sigKey, ...sigList].slice(0, 250)
+      if (m.historical) {
+        await local.set({seenScheduleSigs: nextSigs})
+        return {recordedHistorical: true}
+      }
+
+      if (m.directive.action === 'cancel') {
+        let cancelled = 0
+        for (const s of schedList) {
+          if ((s.status === 'scheduled' || s.status === 'running' || s.status === 'paused') &&
+              sameConversationTarget(s.targetUrl, src.url)) {
+            s.status = 'cancelled'
+            s.nextRunAt = 0
+            cancelled++
+          }
+        }
+        await local.set({schedules: schedList, seenScheduleSigs: nextSigs})
+        await clearWakeTicketsForTarget(src.id)
+        await syncScheduleAlarms()
+        return {cancelled}
+      }
+
+      const recentAgentCount = schedList.filter(s =>
+        s.origin === 'agent' &&
+        s.targetId === src.id &&
+        Date.now() - (s.createdAt || 0) < 2 * 3600 * 1000
+      ).length
+      if (recentAgentCount >= 25) {
+        await local.set({seenScheduleSigs: nextSigs})
+        throw Error('单对话 2 小时内自动链式定时已达上限 (25 次)')
+      }
+
+      const task = createScheduleTask({
+        ...m.directive,
+        targetUrl: src.url,
+        chatTitle: m.chatTitle || '',
+        origin: 'agent',
+        surface: isEmbedGemini ? 'embed' : 'tab'
+      })
+      const nextSchedules = [task, ...schedList].slice(0, 100)
+      await local.set({schedules: nextSchedules, seenScheduleSigs: nextSigs})
+      await syncScheduleAlarms()
+      return {created: task}
+    }
+    if (m.type === 'checkPendingWake') {
+      if (!src?.id) return null
+      const primaryKey = isEmbedGemini ? 'wakeEmbed' : wakeTabKey(tab.id)
+      const fallbackKey = wakeTargetKey(src.id)
+      const bag = await session.get([primaryKey, fallbackKey])
+      const ticket = bag[primaryKey] || bag[fallbackKey] || null
+      if (!ticket) return null
+      if (Date.now() - (ticket.triggeredAt || 0) > 300000) {
+        await clearWakeTicketsForTarget(src.id, ticket.taskId)
+        return null
+      }
+      if (!sameConversationTarget(src.url, ticket.targetUrl)) return null
+      return ticket
+    }
+    if (m.type === 'scheduleDelivered') {
+      const task = schedList.find(s => s.id === m.taskId)
+      if (task) {
+        task.runCount = (task.runCount || 0) + 1
+        task.lastRunAt = Date.now()
+        if (task.intervalMs > 0 && task.runCount < task.maxRuns && task.status !== 'cancelled' && task.status !== 'paused') {
+          task.status = 'scheduled'
+          task.nextRunAt = Date.now() + task.intervalMs
+        } else {
+          task.status = 'done'
+          task.nextRunAt = 0
+        }
+        await local.set({schedules: schedList})
+      }
+      await clearWakeTicketsForTarget(src?.id || task?.targetId || '', m.taskId)
+      await syncScheduleAlarms()
+      return task || true
     }
     if (m.type === 'markRenamed') {
       const target = nodes.find(x => x.id === m.id || (m.url && route(x.url)?.id === route(m.url)?.id))
@@ -524,11 +795,107 @@ async function handle(m, sender) {
   }
 
   if (sender.url !== panel) throw Error('请求来源无效')
-  if (m.type === 'getSettings') return {settings: cfg, stats, notebooks}
+  if (m.type === 'getSettings') return {settings: cfg, stats, notebooks, schedules: schedList}
   if (m.type === 'setSettings') {
     const next = normalizeSettings({...cfg, ...(m.settings || {})})
     await local.set({settings: next, settingsVersion: 3})
     return next
+  }
+  if (m.type === 'getActiveConversation') {
+    if (!chrome.tabs?.query) return null
+    const winTabs = m.windowId
+      ? await chrome.tabs.query({windowId: m.windowId}).catch(() => [])
+      : await chrome.tabs.query({}).catch(() => [])
+    const activeGem = winTabs.find(t => t.active && route(t.url || '')?.site === 'Gemini') ||
+      winTabs.find(t => route(t.url || '')?.site === 'Gemini' && route(t.url || '')?.id)
+    if (!activeGem) return null
+    const parsed = route(activeGem.url)
+    let info = null
+    if (typeof activeGem.id === 'number' && chrome.tabs.sendMessage) {
+      info = await chrome.tabs.sendMessage(activeGem.id, {type: 'inspectConversation'}).catch(() => null)
+    }
+    return {
+      tabId: activeGem.id,
+      url: info?.url && route(info.url)?.id ? route(info.url).url : parsed.url,
+      id: route(info?.url || activeGem.url)?.id || '',
+      title: cleanParentTitle(info?.title || activeGem.title || '') || (parsed?.notebookId ? 'Notebook 会话' : '当前 Gemini 对话')
+    }
+  }
+  if (m.type === 'injectProtocolToActive') {
+    if (!chrome.tabs?.query) throw Error('无法访问浏览器标签页')
+    const winTabs = m.windowId
+      ? await chrome.tabs.query({windowId: m.windowId}).catch(() => [])
+      : await chrome.tabs.query({}).catch(() => [])
+    const targetTab = (m.targetUrl && winTabs.find(t => t?.url && sameConversationTarget(t.url, m.targetUrl))) ||
+      winTabs.find(t => t.active && route(t.url || '')?.site === 'Gemini') ||
+      winTabs.find(t => route(t.url || '')?.site === 'Gemini')
+    if (!targetTab || typeof targetTab.id !== 'number') {
+      throw Error('未找到已打开的 Gemini 对话标签页')
+    }
+    await chrome.tabs.update(targetTab.id, {active: true}).catch(() => {})
+    const resp = await chrome.tabs.sendMessage(targetTab.id, {
+      type: 'injectScheduleProtocol',
+      text: m.text || '',
+      autoSend: Boolean(m.autoSend)
+    }).catch(() => null)
+    if (!resp?.ok) throw Error('注入失败，请确认 Gemini 页面已加载完成')
+    return resp
+  }
+  if (m.type === 'createSchedule') {
+    const task = createScheduleTask({...(m.spec || {}), origin: 'user'})
+    const nextSchedules = [task, ...schedList].slice(0, 100)
+    await local.set({schedules: nextSchedules})
+    await syncScheduleAlarms()
+    return task
+  }
+  if (m.type === 'triggerScheduleNow') {
+    const task = schedList.find(s => s.id === m.scheduleId)
+    if (!task) throw Error('找不到该定时任务')
+    if (task.status === 'done' || task.status === 'cancelled') {
+      task.status = 'scheduled'
+      if (task.runCount >= task.maxRuns) task.maxRuns = task.runCount + 1
+    }
+    await local.set({schedules: schedList})
+    const res = await deliverScheduleTask(task.id)
+    await syncScheduleAlarms()
+    return res
+  }
+  if (m.type === 'toggleSchedulePause') {
+    const task = schedList.find(s => s.id === m.scheduleId)
+    if (!task) throw Error('找不到该定时任务')
+    if (task.status === 'paused') {
+      task.status = 'scheduled'
+      if (!task.nextRunAt || task.nextRunAt <= Date.now()) {
+        task.nextRunAt = Date.now() + (task.intervalMs || 60000)
+      }
+    } else if (task.status === 'scheduled' || task.status === 'running') {
+      task.status = 'paused'
+      await clearWakeTicketsForTarget(task.targetId, task.id)
+    }
+    await local.set({schedules: schedList})
+    await syncScheduleAlarms()
+    return task
+  }
+  if (m.type === 'deleteSchedule') {
+    const target = schedList.find(s => s.id === m.scheduleId)
+    const nextSchedules = schedList.filter(s => s.id !== m.scheduleId)
+    await local.set({schedules: nextSchedules})
+    if (target) await clearWakeTicketsForTarget(target.targetId, target.id)
+    await syncScheduleAlarms()
+    return true
+  }
+  if (m.type === 'focusScheduleConversation') {
+    const task = schedList.find(s => s.id === m.scheduleId)
+    if (!task) throw Error('找不到该定时任务')
+    if (task.surface === 'embed') {
+      const seq = ++launchSeq
+      const embedView = {url: task.targetUrl, nodeId: '', seq, ts: Date.now(), forceReload: false}
+      await session.set({embedView})
+      return {opened: 'embed', embedUrl: task.targetUrl}
+    }
+    if (await focusExistingTab(m.windowId, task.targetUrl)) return {opened: 'tab', reused: true}
+    await chrome.tabs.create({windowId: m.windowId, url: task.targetUrl, active: true})
+    return {opened: 'tab'}
   }
   if (m.type === 'openDirectEmbed') {
     const target = route(m.url || 'https://gemini.google.com/app')
@@ -657,10 +1024,19 @@ chrome.storage.onChanged?.addListener((changes, area) => {
 })
 
 let queue = Promise.resolve()
+function enqueueWork(fn) {
+  const next = queue.then(fn)
+  queue = next.catch(() => {})
+  return next
+}
+
+// Re-arm alarms & run any overdue schedules immediately upon service worker startup
+migrated.then(() => enqueueWork(() => processDueSchedules())).catch(() => {})
+
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (m.type === 'capture' && sender.tab && sender.tab.id >= 0 && (!m.launch || cachedOpenMode === 'embed')) {
     chrome.sidePanel.open({windowId: sender.tab.windowId}).catch(() => {})
   }
-  queue = queue.then(() => handle(m, sender)).then(value => reply({value}), e => reply({error: e.message}))
+  enqueueWork(() => handle(m, sender)).then(value => reply({value}), e => reply({error: e.message}))
   return true
 })

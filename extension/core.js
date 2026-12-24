@@ -255,6 +255,263 @@ export function route(raw) {
   }
 }
 
+export function sameConversationTarget(urlA, urlB) {
+  const a = route(urlA)
+  const b = route(urlB)
+  if (!a?.id || !b?.id || a.site !== b.site) return false
+  if (a.site === 'Gemini' && !sameGeminiAccount(a.home, b.home)) return false
+  if (a.kind !== b.kind) return false
+  return a.id === b.id
+}
+
+const MAX_SCHEDULE_DELAY_MS = 30 * 24 * 60 * 60 * 1000
+const MIN_SCHEDULE_DELAY_MS = 1000
+
+export function parseDurationMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) return 0
+    return Math.min(MAX_SCHEDULE_DELAY_MS, Math.max(MIN_SCHEDULE_DELAY_MS, Math.round(raw * 60000)))
+  }
+  if (typeof raw !== 'string') return 0
+  const s = raw.trim().toLowerCase()
+  if (!s) return 0
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|毫秒|s|sec|secs|second|seconds|秒|m|min|mins|minute|minutes|分|分钟|分鐘|h|hr|hrs|hour|hours|小时|小時|d|day|days|天)?$/i)
+  if (!m) return 0
+  const val = Number(m[1])
+  if (!Number.isFinite(val) || val <= 0) return 0
+  const unit = (m[2] || 'm').toLowerCase()
+  let mult = 60000
+  if (unit === 'ms' || unit === '毫秒') mult = 1
+  else if (/^(s|sec|secs|second|seconds|秒)$/.test(unit)) mult = 1000
+  else if (/^(m|min|mins|minute|minutes|分|分钟|分鐘)$/.test(unit)) mult = 60000
+  else if (/^(h|hr|hrs|hour|hours|小时|小時)$/.test(unit)) mult = 3600000
+  else if (/^(d|day|days|天)$/.test(unit)) mult = 86400000
+  return Math.min(MAX_SCHEDULE_DELAY_MS, Math.max(MIN_SCHEDULE_DELAY_MS, Math.round(val * mult)))
+}
+
+function parseTimestampMs(raw, now = Date.now()) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > now) return Math.round(raw)
+  if (typeof raw !== 'string' || !raw.trim()) return 0
+  const txt = raw.trim()
+  const clock = txt.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
+  if (clock) {
+    const d = new Date(now)
+    d.setHours(Number(clock[1]), Number(clock[2]), Number(clock[3] || 0), 0)
+    if (d.getTime() <= now) d.setDate(d.getDate() + 1)
+    return d.getTime()
+  }
+  const parsed = Date.parse(txt)
+  return Number.isFinite(parsed) && parsed > now ? parsed : 0
+}
+
+const PLACEHOLDER_PROMPTS = new Set([
+  '...',
+  '…',
+  '下一次要检查或执行的任务',
+  '到点后注入本对话让你继续执行的具体指令',
+  '在此填写到点要注入执行的任务指令'
+])
+
+function normalizeDirectiveObject(obj, rawSig, now = Date.now()) {
+  if (!obj || typeof obj !== 'object') return null
+  const actionRaw = String(obj.action || (obj.cancel ? 'cancel' : 'create')).trim().toLowerCase()
+  if (actionRaw === 'cancel' || actionRaw === 'stop' || actionRaw === 'clear') {
+    return {
+      action: 'cancel',
+      targetId: typeof obj.cancel === 'string' ? obj.cancel : (obj.id || 'all'),
+      rawSignature: rawSig
+    }
+  }
+
+  const prompt = String(obj.prompt ?? obj.task ?? obj.message ?? obj.instruction ?? '').trim().slice(0, 8000)
+  if (!prompt || PLACEHOLDER_PROMPTS.has(prompt)) return null
+
+  let delayMs = 0
+  if (obj.delayMs && Number.isFinite(Number(obj.delayMs))) {
+    delayMs = Math.min(MAX_SCHEDULE_DELAY_MS, Math.max(MIN_SCHEDULE_DELAY_MS, Math.round(Number(obj.delayMs))))
+  } else if (obj.inSeconds != null && Number.isFinite(Number(obj.inSeconds))) {
+    delayMs = parseDurationMs(String(obj.inSeconds) + 's')
+  } else if (obj.inMinutes != null && Number.isFinite(Number(obj.inMinutes))) {
+    delayMs = parseDurationMs(Number(obj.inMinutes))
+  } else if (obj.delay != null || obj.in != null || obj.after != null) {
+    delayMs = parseDurationMs(obj.delay ?? obj.in ?? obj.after)
+  }
+
+  let intervalMs = 0
+  if (obj.intervalMs && Number.isFinite(Number(obj.intervalMs))) {
+    intervalMs = Math.max(5000, Math.round(Number(obj.intervalMs)))
+  } else if (obj.intervalMinutes != null && Number.isFinite(Number(obj.intervalMinutes)) && Number(obj.intervalMinutes) > 0) {
+    intervalMs = Math.max(5000, parseDurationMs(Number(obj.intervalMinutes)))
+  } else if (obj.every != null || obj.interval != null) {
+    const parsedEvery = parseDurationMs(obj.every ?? obj.interval)
+    if (parsedEvery > 0) intervalMs = Math.max(5000, parsedEvery)
+  }
+
+  let runAt = parseTimestampMs(obj.at ?? obj.runAt, now)
+  if (!runAt) {
+    const effectiveDelay = delayMs || intervalMs
+    if (!effectiveDelay) return null
+    runAt = now + effectiveDelay
+  }
+
+  const rawMax = Number(obj.repeat ?? obj.maxRuns ?? (intervalMs > 0 ? 5 : 1))
+  const maxRuns = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(50, Math.round(rawMax)) : 1
+  const title = String(obj.title || prompt).replace(/\s+/g, ' ').trim().slice(0, 60)
+
+  return {
+    action: 'create',
+    title,
+    prompt,
+    runAt,
+    delayMs: Math.max(MIN_SCHEDULE_DELAY_MS, runAt - now),
+    intervalMs: maxRuns > 1 ? intervalMs : 0,
+    maxRuns: intervalMs > 0 ? maxRuns : 1,
+    allowSelfReschedule: obj.allowSelfReschedule !== false,
+    rawSignature: rawSig
+  }
+}
+
+export function extractAgentScheduleDirectives(text, now = Date.now()) {
+  if (typeof text !== 'string' || !text.trim()) return []
+  const out = []
+  const seen = new Set()
+
+  // 1. Fenced ```acw-schedule ... ``` or ```json { "acwSchedule": ... } ``` blocks
+  const fenceRe = /```(?:acw-schedule|acw_schedule|json)?\s*\r?\n?([\s\S]*?)```/gi
+  for (const m of text.matchAll(fenceRe)) {
+    const full = m[0]
+    const inner = (m[1] || '').trim()
+    const isExplicitFence = /^```(?:acw-schedule|acw_schedule)\b/i.test(full)
+    if (!inner.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(inner)
+      if (!isExplicitFence && !parsed.acwSchedule && parsed.type !== 'acw-schedule') continue
+      const sig = inner.replace(/\s+/g, ' ').slice(0, 300)
+      if (seen.has(sig)) continue
+      const norm = normalizeDirectiveObject(parsed, sig, now)
+      if (norm) {
+        seen.add(sig)
+        out.push(norm)
+      }
+    } catch {}
+  }
+
+  // 2. Rendered Gemini code-block text (where Markdown backticks were stripped by DOM renderer)
+  const renderedRe = /(?:acw[-_]schedule(?:\s+(?:copy(?:\s+code)?|复制(?:代码)?))?\s*)?(\{[^{}]{10,2000}\})/gi
+  for (const m of text.matchAll(renderedRe)) {
+    const fullMatch = m[0]
+    const jsonCandidate = (m[1] || '').trim()
+    const hasHeader = /^acw[-_]schedule\b/i.test(fullMatch.trim())
+    if (!hasHeader && !/"acwSchedule"\s*:\s*true/i.test(jsonCandidate) && !/"type"\s*:\s*"acw-schedule"/i.test(jsonCandidate)) {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(jsonCandidate)
+      const sig = jsonCandidate.replace(/\s+/g, ' ').slice(0, 300)
+      if (seen.has(sig)) continue
+      const norm = normalizeDirectiveObject(parsed, sig, now)
+      if (norm) {
+        seen.add(sig)
+        out.push(norm)
+      }
+    } catch {}
+  }
+
+  // 3. Single-line bracketed [ACW_SCHEDULE: delay=3m | prompt=...] tags
+  const tagRe = /\[ACW[-_]SCHEDULE\s*:\s*([^\]]+)\]/gi
+  for (const m of text.matchAll(tagRe)) {
+    const body = (m[1] || '').trim()
+    if (!body) continue
+    const obj = {}
+    for (const part of body.split(/\s*\|\s*/)) {
+      const eq = part.indexOf('=')
+      if (eq <= 0) continue
+      const k = part.slice(0, eq).trim()
+      const v = part.slice(eq + 1).trim()
+      if (k && v) obj[k] = v
+    }
+    const sig = body.replace(/\s+/g, ' ').slice(0, 300)
+    if (seen.has(sig)) continue
+    const norm = normalizeDirectiveObject(obj, sig, now)
+    if (norm) {
+      seen.add(sig)
+      out.push(norm)
+    }
+  }
+
+  return out
+}
+
+export function createScheduleTask(spec = {}, now = Date.now(), id = crypto.randomUUID()) {
+  const target = route(spec.targetUrl || '')
+  if (!target?.id || target.site !== 'Gemini') {
+    throw Error('定时任务必须绑定一个具体的已保存 Gemini 或 Notebook 会话')
+  }
+  const prompt = typeof spec.prompt === 'string' ? spec.prompt.trim().slice(0, 8000) : ''
+  if (!prompt) throw Error('请输入到点要发送的定时任务内容')
+
+  let nextRunAt = Number(spec.runAt) || 0
+  if (!nextRunAt || nextRunAt <= now) {
+    const dMs = Number(spec.delayMs) > 0 ? Number(spec.delayMs) : parseDurationMs(spec.delay ?? spec.inMinutes ?? 1)
+    if (!dMs) throw Error('请设置有效的定时延迟或触发时间')
+    nextRunAt = now + Math.max(MIN_SCHEDULE_DELAY_MS, dMs)
+  }
+
+  let intervalMs = Number(spec.intervalMs) > 0 ? Math.max(5000, Math.round(Number(spec.intervalMs))) : 0
+  if (!intervalMs && spec.every) {
+    const parsedEvery = parseDurationMs(spec.every)
+    if (parsedEvery > 0) intervalMs = Math.max(5000, parsedEvery)
+  }
+  const rawMax = Number(spec.maxRuns ?? (intervalMs > 0 ? 5 : 1))
+  const maxRuns = intervalMs > 0 ? Math.min(50, Math.max(1, Math.round(rawMax || 5))) : 1
+
+  const chatTitle = cleanParentTitle(spec.chatTitle || '') || (target.notebookId ? 'Notebook 会话' : 'Gemini 对话')
+  const title = (typeof spec.title === 'string' && spec.title.trim() ? spec.title.trim() : prompt)
+    .replace(/\s+/g, ' ')
+    .slice(0, 60)
+
+  return {
+    id,
+    targetUrl: target.url,
+    targetId: target.id,
+    chatTitle,
+    title,
+    prompt,
+    origin: spec.origin === 'agent' ? 'agent' : 'user',
+    surface: spec.surface === 'embed' ? 'embed' : 'tab',
+    nextRunAt: Math.round(nextRunAt),
+    intervalMs,
+    maxRuns,
+    runCount: 0,
+    status: 'scheduled',
+    allowSelfReschedule: spec.allowSelfReschedule !== false,
+    createdAt: now,
+    lastTriggeredAt: 0,
+    lastRunAt: 0
+  }
+}
+
+export const AGENT_SCHEDULE_PROTOCOL_HINT = [
+  '【AI Chat Workbench 定时自唤起协议】',
+  '当你需要设定定时任务、稍后自动回到当前对话继续检查或执行下一步时，请在回复末尾输出如下代码块（delay 支持 10s / 3m / 1h，可选 every 与 repeat）：',
+  '```acw-schedule',
+  '{"acwSchedule": true, "delay": "3m", "prompt": "到点后注入本对话让你继续执行的具体指令"}',
+  '```'
+].join('\n')
+
+export function formatWakePrompt(task) {
+  const stepTag = task.maxRuns > 1
+    ? `[⏰ 定时任务唤起 · 第 ${(task.runCount || 0) + 1}/${task.maxRuns} 次]`
+    : '[⏰ 定时任务唤起]'
+  const lines = [`${stepTag} ${task.prompt}`]
+  if (task.allowSelfReschedule && (!task.intervalMs || (task.runCount || 0) + 1 >= task.maxRuns)) {
+    lines.push(
+      '（若本次检查后仍需延迟跟进，可在回复末尾附 `acw-schedule` 代码块设定下一次自动唤起；若已完成则无需再附。）'
+    )
+  }
+  return lines.join('\n\n')
+}
+
 export function pageUrl(sender) {
   if (sender?.frameId > 0) return sender?.url || sender?.tab?.url || ''
   return sender?.tab?.url || sender?.url || ''

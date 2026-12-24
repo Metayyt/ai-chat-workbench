@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "AI Chat Workbench",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "minimum_chrome_version": "116",
-  "description": "在 Gemini 与 Gemini Notebook 侧边栏内创建原生分支追问，极简分屏界面，支持分支自动命名折叠与工具权限自动放行。",
-  "permissions": ["sidePanel", "storage", "declarativeNetRequest", "scripting"],
+  "description": "在 Gemini 与 Gemini Notebook 侧边栏内创建原生分支追问，支持绑定原对话的 Agent 定时任务自动唤起与工具权限自动放行。",
+  "permissions": ["sidePanel", "storage", "declarativeNetRequest", "scripting", "alarms"],
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://notebook.google.com/*",

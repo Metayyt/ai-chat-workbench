@@ -331,6 +331,8 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
   let nextTabId = 20
   const removedTabs = []
   const msgListeners = []
+  const tabContentListeners = new Map()
+  const alarmListeners = []
 
   globalThis.chrome = {
     runtime: {
@@ -338,6 +340,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       getURL: p => `chrome-extension://acwe2e/${p}`,
       onMessage: {addListener: fn => msgListeners.push(fn)},
       onInstalled: {addListener: () => {}}
+    },
+    alarms: {
+      create: () => {},
+      clear: async () => true,
+      onAlarm: {addListener: fn => alarmListeners.push(fn)}
     },
     scripting: {executeScript: async () => {}},
     sidePanel: {setPanelBehavior: () => {}, open: async () => {}},
@@ -347,7 +354,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       session: makeArea('session'),
       onChanged: {addListener: fn => storageListeners.push(fn)}
     },
-    windows: {get: async id => ({id, left: 0, top: 0, width: 1440, height: 900}), create: async () => { throw Error('Should not create popup') }},
+    windows: {
+      get: async id => ({id, left: 0, top: 0, width: 1440, height: 900}),
+      getLastFocused: async () => ({id: 10}),
+      create: async () => { throw Error('Should not create popup') }
+    },
     tabs: {
       onRemoved: {addListener: () => {}},
       get: async id => structuredClone(tabs.get(id)),
@@ -371,7 +382,14 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
       remove: async id => {
         removedTabs.push(id)
         tabs.delete(id)
-      }
+      },
+      sendMessage: (tabId, msg) => new Promise((resolve, reject) => {
+        const fn = tabContentListeners.get(tabId)
+        if (!fn) return reject(Error('No content script on tab ' + tabId))
+        let replied = false
+        const asyncRet = fn(msg, {}, res => { replied = true; resolve(res) })
+        if (!asyncRet && !replied) resolve(undefined)
+      })
     }
   }
 
@@ -946,6 +964,175 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.equal(stores.session.embedView?.url, nbUrl)
     assert.equal(stores.session['job:embed']?.mode, 'notebook')
     assert.ok(fbCap.value.id)
+
+    // =========================================================================
+    // 6. Full Closed-Loop Agent Scheduled Task E2E:
+    //    Gemini outputs a rendered <code-block> acw-schedule directive inside
+    //    /app/agent-sched-thread -> plugin registers 1s alarm bound to that chat
+    //    -> user navigates Tab 1 away to /app/other-unrelated-chat
+    //    -> timer fires -> worker re-opens /app/agent-sched-thread in a tab
+    //    -> gemini.js injects wake prompt into .ql-editor & clicks Send
+    //    -> Gemini wakes up, triggers a Taonex MCP card (auto-approved!),
+    //       produces final reply, and schedule transitions to 'done' (1/1)!
+    // =========================================================================
+    const schedChatUrl = 'https://gemini.google.com/app/agent-sched-thread'
+    tabs.get(1).url = schedChatUrl
+
+    const schedPage1 = createMiniDocument(schedChatUrl)
+    schedPage1.doc.title = 'TaoQuant 自动巡检 - Google Gemini'
+    const spMain1 = schedPage1.doc.createElement('main')
+
+    // Pre-existing historical directive at boot must NOT re-trigger
+    const oldTurn = schedPage1.doc.createElement('model-response')
+    const oldMc = schedPage1.doc.createElement('message-content')
+    const oldP = schedPage1.doc.createElement('p')
+    oldP.textContent = '[ACW_SCHEDULE: delay=5m | prompt=昨日旧任务不应重放]'
+    oldMc.append(oldP)
+    oldTurn.append(oldMc)
+    spMain1.append(oldTurn)
+
+    const spRich1 = schedPage1.doc.createElement('rich-textarea')
+    const spEd1 = schedPage1.doc.createElement('div'); spEd1.setAttribute('class', 'ql-editor'); spEd1.setAttribute('contenteditable', 'true')
+    spRich1.append(spEd1)
+    const spSend1 = schedPage1.doc.createElement('button'); spSend1.setAttribute('aria-label', 'Send message')
+    schedPage1.doc.body.append(spMain1, spRich1, spSend1)
+
+    const topWin = {
+      top: null,
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getSelection: () => ({rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {}}),
+      getComputedStyle: el => el.style
+    }
+    topWin.top = topWin
+
+    runGeminiInVm(topWin, schedPage1.doc, schedPage1.locationObj, {
+      runtime: {
+        id: 'acwe2e',
+        sendMessage: msg => sendFromTab(1, msg),
+        onMessage: {addListener: fn => tabContentListeners.set(1, fn)}
+      },
+      storage: {onChanged: {addListener: fn => storageListeners.push(fn)}}
+    }, schedPage1.observers)
+
+    await new Promise(r => setTimeout(r, 250))
+    assert.equal((stores.local.schedules || []).length, 0, 'Historical directive present on initial page load is NOT re-scheduled')
+
+    // Verify Side Panel protocol injection into active conversation input box!
+    await new Promise(r => workerListener(
+      {type: 'injectProtocolToActive', windowId: 10, text: '【定时自唤起协议】'},
+      {url: 'chrome-extension://acwe2e/panel.html'},
+      r
+    ))
+    assert.match(spEd1.innerText, /定时自唤起协议/)
+    spEd1.replaceChildren()
+
+    // Now Gemini finishes generating a NEW live reply containing a rendered <code-block> with acw-schedule!
+    const liveTurn = schedPage1.doc.createElement('model-response')
+    const liveMc = schedPage1.doc.createElement('message-content')
+    const liveIntro = schedPage1.doc.createElement('p')
+    liveIntro.textContent = '目前 @qrt-c 仍在跑集成测试，我已设定 1 秒后自动回来复查并推进合入：'
+    const codeBlock = schedPage1.doc.createElement('code-block')
+    const headerSpan = schedPage1.doc.createElement('span'); headerSpan.textContent = 'acw-schedule Copy code'
+    const codeEl = schedPage1.doc.createElement('code')
+    codeEl.textContent = JSON.stringify({
+      delay: '1s',
+      prompt: '复查 @qrt-c 集成测试是否全绿，全绿则立即执行合入与通知'
+    })
+    codeBlock.append(headerSpan, codeEl)
+    liveMc.append(liveIntro, codeBlock)
+    liveTurn.append(liveMc)
+    spMain1.append(liveTurn)
+
+    const regDeadline = Date.now() + 3500
+    while (Date.now() < regDeadline && !(stores.local.schedules || []).length) {
+      await new Promise(r => setTimeout(r, 120))
+    }
+    assert.equal(stores.local.schedules.length, 1, 'Gemini Agent self-scheduled task automatically captured & registered!')
+    const agentTask = stores.local.schedules[0]
+    assert.equal(agentTask.origin, 'agent')
+    assert.equal(agentTask.targetUrl, schedChatUrl)
+    assert.equal(agentTask.chatTitle, 'TaoQuant 自动巡检')
+
+    // User switches Tab 1 away to another unrelated conversation with an unsent draft!
+    tabs.get(1).url = 'https://gemini.google.com/app/other-unrelated-chat'
+    schedPage1.locationObj.setPath('/app/other-unrelated-chat')
+    spEd1.textContent = '用户在其他对话里正在输入的草稿'
+
+    // Wait for the 1s precision timer in worker.js to fire and open a dedicated tab to schedChatUrl!
+    const reopenDeadline = Date.now() + 4000
+    let wokeTab = null
+    while (Date.now() < reopenDeadline && !wokeTab) {
+      wokeTab = [...tabs.values()].find(t => t.id !== 1 && t.url === schedChatUrl)
+      if (!wokeTab) await new Promise(r => setTimeout(r, 100))
+    }
+    assert.ok(wokeTab, 'Timer fired and worker automatically opened dedicated tab to bound conversation!')
+    assert.equal(spEd1.textContent, '用户在其他对话里正在输入的草稿', 'Unrelated conversation draft was NEVER touched!')
+
+    // Mount gemini.js on the reopened bound conversation tab (/u/0/app/agent-sched-thread)
+    const wokeDoc = createMiniDocument('https://gemini.google.com/u/0/app/agent-sched-thread')
+    const wokeMain = wokeDoc.doc.createElement('main')
+    const wokeRich = wokeDoc.doc.createElement('rich-textarea')
+    const wokeEd = wokeDoc.doc.createElement('div'); wokeEd.setAttribute('class', 'ql-editor'); wokeEd.setAttribute('contenteditable', 'true')
+    wokeRich.append(wokeEd)
+    const wokeStop = wokeDoc.doc.createElement('button'); wokeStop.setAttribute('aria-label', 'Stop response'); wokeStop.hidden = true
+
+    let wokePromptReceived = ''
+    let wokeMcpApproved = false
+    let wokeFinalReply = ''
+
+    const wokeSend = wokeDoc.doc.createElement('button')
+    wokeSend.setAttribute('aria-label', 'Send message')
+    wokeSend.onclick = () => {
+      wokePromptReceived = wokeEd.innerText
+      wokeEd.replaceChildren()
+      wokeStop.hidden = false
+
+      const wakeReplyTurn = wokeDoc.doc.createElement('model-response')
+      const rc = wokeDoc.doc.createElement('response-container')
+      const mc = wokeDoc.doc.createElement('message-content')
+      const rp = wokeDoc.doc.createElement('p'); rp.textContent = '收到定时唤起，正在连接 Taonex 复查 @qrt-c…'
+      mc.append(rp)
+
+      const mcpCard = wokeDoc.doc.createElement('div')
+      const bDeny = wokeDoc.doc.createElement('button'); bDeny.textContent = "Don't allow"
+      const bOnce = wokeDoc.doc.createElement('button'); bOnce.textContent = 'Allow once'
+      const bAlways = wokeDoc.doc.createElement('button'); bAlways.textContent = 'Always allow'
+      bAlways.onclick = () => {
+        wokeMcpApproved = true
+        mcpCard.remove()
+        wokeFinalReply = '@qrt-c 195 项集成测试已全部通过，已完成线上合入与收尾！'
+        rp.textContent = wokeFinalReply
+        wokeStop.hidden = true
+      }
+      mcpCard.append(bDeny, bOnce, bAlways)
+      rc.append(mc, mcpCard)
+      wakeReplyTurn.append(rc)
+      wokeMain.append(wakeReplyTurn)
+    }
+    wokeDoc.doc.body.append(wokeMain, wokeRich, wokeSend, wokeStop)
+
+    runGeminiInVm(topWin, wokeDoc.doc, wokeDoc.locationObj, {
+      runtime: {
+        id: 'acwe2e',
+        sendMessage: msg => sendFromTab(wokeTab.id, msg),
+        onMessage: {addListener: fn => tabContentListeners.set(wokeTab.id, fn)}
+      },
+      storage: {onChanged: {addListener: fn => storageListeners.push(fn)}}
+    }, wokeDoc.observers)
+
+    const finishWakeDeadline = Date.now() + 5000
+    while (Date.now() < finishWakeDeadline && (!wokeFinalReply || stores.local.schedules[0]?.status !== 'done')) {
+      await new Promise(r => setTimeout(r, 120))
+    }
+
+    assert.match(wokePromptReceived, /\[⏰ 定时任务唤起\] 复查 @qrt-c 集成测试是否全绿/, 'Scheduled prompt injected into exact bound conversation input box!')
+    assert.equal(wokeMcpApproved, true, 'English MCP card ("Always allow") automatically approved during scheduled wake-up run!')
+    assert.match(wokeFinalReply, /已完成线上合入与收尾/)
+    assert.equal(stores.local.schedules[0].status, 'done')
+    assert.equal(stores.local.schedules[0].runCount, 1)
   } finally {
     intervals.forEach(clearInterval)
   }
