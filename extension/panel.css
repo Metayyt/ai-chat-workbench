@@ -20,7 +20,19 @@ nav [aria-pressed=true]{border-color:var(--green);font-weight:700;color:var(--gr
 .embedBar{padding:6px 10px;background:#eef4ee;border-bottom:1px solid var(--line);flex:none}
 .embedBar strong{font-size:12px;margin-right:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#123e35}
 .embedBar button{padding:4px 8px;font-size:11.5px;flex:none}
-#embedEmpty{padding:48px 24px;text-align:center;color:var(--muted)}
+#notebookStrip{display:flex;align-items:center;gap:6px;padding:5px 10px;background:#f8fbf6;border-bottom:1px solid var(--line);overflow-x:auto;flex:none;scrollbar-width:thin}
+.nbLabel{font-size:11.5px;font-weight:600;color:#2b5442;white-space:nowrap}
+#notebookPills{display:flex;align-items:center;gap:5px}
+.nbChip{padding:3px 9px;font-size:11.5px;border-radius:999px;background:white;border:1px solid #bfd2c2;color:#19352d;white-space:nowrap}
+.nbChip.active{background:#123e35;color:#eefce2;border-color:#123e35}
+#openBlankEmbed,#refreshNotebooks{padding:3px 8px;font-size:11.5px;border-radius:999px;white-space:nowrap;flex:none}
+#refreshNotebooks{margin-left:auto}
+#embedEmpty{padding:28px 18px;text-align:center;color:var(--muted);overflow:auto}
+#embedEmpty h3{color:#123e35;font-size:15.5px;margin:0 0 6px}
+#embedEmpty p{max-width:340px;margin:0 auto 14px;line-height:1.55}
+.nbGrid{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;margin:10px auto 16px;max-width:360px}
+.nbUrlRow{max-width:360px;margin:0 auto}
+.nbUrlRow button{flex:none}
 #embedFrame{border:0;width:100%;flex:1;min-height:0;background:white}
 main{flex:1;overflow:auto;width:100%;max-width:620px;margin:0 auto;padding:12px 14px}
 button,input,textarea,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:10px;background:white;padding:8px 11px;min-width:0}
@@ -63,6 +75,7 @@ label>*{font-weight:400;margin-top:5px}
 summary{cursor:pointer;padding:4px 0}
 .primary,a{background:var(--green);color:white;font-weight:600;padding:10px 12px;border:0;border-radius:10px;text-decoration:none}
 .primary{margin:10px 0 8px;width:100%}
+.primary.altPrimary{background:#215848;margin-top:0}
 .primary:hover,a:hover{background:#22594a}
 .danger,#invalid{color:#a8322b}
 hr{border:0;border-top:1px solid var(--line);margin:14px 0}

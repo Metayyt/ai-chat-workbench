@@ -60,6 +60,10 @@ class MiniNode {
     if (k === 'class') this.className = val
     if (k === 'hidden') this.hidden = true
   }
+  removeAttribute(k) {
+    this.attributes.delete(k)
+    if (k === 'hidden') this.hidden = false
+  }
   getAttribute(k) {
     if (k === 'id' && this.id) return this.id
     if (k === 'class' && this.className) return this.className
@@ -135,6 +139,7 @@ class MiniNode {
     if (!this.listeners.has(type)) this.listeners.set(type, [])
     this.listeners.get(type).push(fn)
   }
+  removeEventListener() {}
   dispatchEvent(evt) {
     for (const fn of (this.listeners.get(evt.type) || [])) fn(evt)
     return true
@@ -219,6 +224,7 @@ function createMiniDocument(initialUrl) {
   const observers = []
   let loc = new URL(initialUrl)
   const doc = {
+    title: '',
     activeElement: null,
     listeners: new Map(),
     _observers: observers,
@@ -246,6 +252,9 @@ function createMiniDocument(initialUrl) {
       if (!doc.listeners.has(type)) doc.listeners.set(type, [])
       doc.listeners.get(type).push(fn)
     },
+    removeEventListener() {},
+    dispatchEvent() { return true },
+    getElementById: id => doc.documentElement.querySelector('#' + id),
     querySelectorAll: sel => doc.documentElement.querySelectorAll(sel),
     querySelector: sel => doc.documentElement.querySelector(sel)
   }
@@ -256,6 +265,7 @@ function createMiniDocument(initialUrl) {
   const locationObj = {
     get href() { return loc.href },
     get origin() { return loc.origin },
+    get hostname() { return loc.hostname },
     get pathname() { return loc.pathname },
     setPath(nextPath) { loc = new URL(nextPath, loc.origin) }
   }
@@ -280,7 +290,6 @@ test('idle-shim bounds timeout-less requestIdleCallback in embedded frames only'
 })
 
 test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP + 2-button terminal auto-approve, destructive guard, answer sync & auto-close tab', async () => {
-  // 1. Boot real worker.js with Chrome MV3 mock
   const stores = {local: {}, session: {}}
   const storageListeners = []
   const makeArea = name => ({
@@ -332,7 +341,10 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     tabs: {
       onRemoved: {addListener: () => {}},
       get: async id => structuredClone(tabs.get(id)),
-      query: async ({windowId, active}) => [...tabs.values()].filter(t => t.windowId === windowId && (active === undefined || t.active === active)),
+      query: async ({windowId, active} = {}) => [...tabs.values()].filter(t =>
+        (windowId === undefined || t.windowId === windowId) &&
+        (active === undefined || t.active === active)
+      ),
       create: async opts => {
         const id = ++nextTabId
         for (const t of tabs.values()) t.active = false
@@ -355,17 +367,22 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
 
   await import('../extension/worker.js?dom_e2e=1')
   const workerListener = msgListeners[0]
-  const sendFromTab = (tabId, msg) => new Promise((resolve, reject) => {
+  const sendFromTab = (tabId, msg) => new Promise(resolve => {
     const tab = tabs.get(tabId)
     workerListener(msg, {frameId: 0, url: tab?.url, tab}, res => resolve(res))
   })
+  const sendFromEmbed = (iframeUrl, msg) => new Promise(resolve => {
+    workerListener(
+      {...msg, href: iframeUrl},
+      {frameId: 5, url: iframeUrl, tab: {id: 99, windowId: 10, url: 'chrome-extension://acwe2e/panel.html'}},
+      res => resolve(res)
+    )
+  })
 
-  // Compute exact SHA-256 anchor matching gemini.js fingerprint()
   const quoteText = 'epoch 43 落盘进度仍卡在收据校验，尚未提交。'
   const hashBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(quoteText)))
   const anchor = Array.from(hashBytes).join('-')
 
-  // Set openMode:'tab' to verify tab auto-close, while also testing official rename & left-sidebar folding
   await new Promise(r => workerListener({type: 'setSettings', settings: {openMode: 'tab'}}, {url: 'chrome-extension://acwe2e/panel.html'}, r))
   const capRes = await sendFromTab(1, {
     parentTitle: '量化平台架构优化与重构',
@@ -380,13 +397,11 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
   assert.equal(capRes.value.opened, 'tab')
   assert.equal(tabs.get(branchTabId).url, 'https://gemini.google.com/app/parent')
 
-  // 2. Build realistic Gemini DOM in the newly opened branch tab and execute unmodified extension/gemini.js!
   const {doc, locationObj, observers} = createMiniDocument('https://gemini.google.com/app/parent')
   let deletedTriggered = false
   let mcpClicked = false
   let netClicked = false
 
-  // Dangerous sidebar button (must NEVER be clicked)
   const sidenav = doc.createElement('bard-sidenav')
   const sideCancel = doc.createElement('button'); sideCancel.textContent = '取消'
   const sideDel = doc.createElement('button'); sideDel.textContent = '删除对话'; sideDel.onclick = () => { deletedTriggered = true }
@@ -437,9 +452,6 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     editor.replaceChildren()
     stopBtn.hidden = false
 
-    // Mount new streaming response containing:
-    // (a) 4-button collapsed Taonex MCP card
-    // (b) dangerous [取消, 删除] dialog that MUST NOT be clicked
     const newTurn = doc.createElement('model-response')
     const rc = doc.createElement('response-container')
     const mc = doc.createElement('message-content')
@@ -461,7 +473,6 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     bAlways.onclick = () => {
       mcpClicked = true
       mcpCard.remove()
-      // Next, mount 2-button terminal network permission card [拒绝, 允许]
       const netCard = doc.createElement('div')
       const nDeny = doc.createElement('button'); nDeny.textContent = '拒绝'
       const nAllow = doc.createElement('button'); nAllow.textContent = '允许'
@@ -482,7 +493,6 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
 
   doc.body.append(sidenav, mainEl, branchItem, rich, sendBtn, stopBtn)
 
-  // Execute unmodified extension/gemini.js in isolated VM wired to worker
   const intervals = []
   const tabChrome = {
     runtime: {
@@ -498,38 +508,43 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     innerWidth: 1280,
     innerHeight: 800,
     addEventListener: () => {},
+    removeEventListener: () => {},
     getSelection: () => ({rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {}}),
     getComputedStyle: el => el.style
   }
   win.top = win
 
-  vm.runInNewContext(geminiCode, {
-    window: win,
-    document: doc,
-    location: locationObj,
-    chrome: tabChrome,
-    crypto,
-    TextEncoder,
-    MutationObserver: class {
-      constructor(cb) { this.cb = cb }
-      observe() { observers.push(this.cb) }
-    },
-    InputEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-    KeyboardEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-    Event: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-    getComputedStyle: el => el.style,
-    getSelection: win.getSelection,
-    innerWidth: 1280,
-    innerHeight: 800,
-    navigator: {clipboard: {writeText: async () => {}}},
-    setTimeout,
-    clearTimeout,
-    setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
-    clearInterval
-  })
+  const runGeminiInVm = (targetWin, targetDoc, targetLoc, targetChrome, targetObservers = []) => {
+    vm.runInNewContext(geminiCode, {
+      window: targetWin,
+      document: targetDoc,
+      location: targetLoc,
+      chrome: targetChrome,
+      crypto,
+      TextEncoder,
+      MutationObserver: class {
+        constructor(cb) { this.cb = cb }
+        observe() { targetObservers.push(this.cb) }
+        disconnect() {}
+      },
+      InputEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      KeyboardEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      Event: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
+      getComputedStyle: el => el.style,
+      getSelection: targetWin.getSelection,
+      innerWidth: targetWin.innerWidth || 1280,
+      innerHeight: targetWin.innerHeight || 800,
+      navigator: {clipboard: {writeText: async () => {}}},
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
+      clearInterval
+    })
+  }
+
+  runGeminiInVm(win, doc, locationObj, tabChrome, observers)
 
   try {
-    // Wait for full autonomous cycle: fork -> auto-fill -> auto-send -> 2x permission click -> 3.5s safety cooldown + 1.6s answer settle -> complete & auto-close tab
     const deadline = Date.now() + 9000
     while (Date.now() < deadline && !removedTabs.includes(branchTabId)) {
       await new Promise(r => setTimeout(r, 150))
@@ -547,38 +562,26 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     assert.match(finalNode.note, /edinet\.json/)
     assert.equal(stores.local.stats.approvedCount, 2)
 
-    // Verify hot-reload takeover purges orphaned v0.1.0 "Extension context invalidated." bar without refreshing tab
+    // Verify hot-reload takeover purges orphaned v0.1.0 "Extension context invalidated." bar
     const orphanV010 = doc.createElement('div')
     orphanV010.style.cssText = 'all:initial;position:fixed;z-index:2147483647;max-width:calc(100vw - 24px)'
     orphanV010.textContent = 'Extension context invalidated.'
     doc.documentElement.append(orphanV010)
-    assert.equal(orphanV010.isConnected, true)
+    runGeminiInVm(win, doc, locationObj, tabChrome)
+    assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
 
-    vm.runInNewContext(geminiCode, {
-      window: win,
-      document: doc,
-      location: locationObj,
-      chrome: tabChrome,
-      crypto,
-      TextEncoder,
-      MutationObserver: class { observe() {} disconnect() {} },
-      InputEvent: class {},
-      KeyboardEvent: class {},
-      Event: class {},
-      getComputedStyle: el => el.style,
-      getSelection: win.getSelection,
-      innerWidth: 1280,
-      innerHeight: 800,
-      navigator: {clipboard: {writeText: async () => {}}},
-      setTimeout,
-      clearTimeout,
-      setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
-      clearInterval
-    })
-        assert.equal(orphanV010.isConnected, false, 'Orphaned v0.1.0 invalidated floating bar is automatically purged on hot-reload')
-
-    // Verify Gemini left-sidebar branch folding + official conversation rename on main tab!
+    // Verify Gemini left-sidebar branch folding + official conversation rename + Notebook discovery!
     const mainPage = createMiniDocument('https://gemini.google.com/app/parent')
+    const nbNav = mainPage.doc.createElement('project-sidenav-list')
+    const nbTaoQuant = mainPage.doc.createElement('a')
+    nbTaoQuant.setAttribute('href', '/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294')
+    nbTaoQuant.setAttribute('class', 'selected')
+    nbTaoQuant.textContent = 'TaoQuant'
+    const nbTaonex = mainPage.doc.createElement('a')
+    nbTaonex.setAttribute('href', '/notebook/9b1c2d3e-4455-6677-8899-aabbccddeeff')
+    nbTaonex.textContent = 'Taonex'
+    nbNav.append(nbTaoQuant, nbTaonex)
+
     const convList = mainPage.doc.createElement('conversations-list')
     convList.setAttribute('data-test-id', 'all-conversations')
 
@@ -631,63 +634,195 @@ test('gemini.js + worker.js full DOM E2E: native fork, auto-send, 4-button MCP +
     const rowOwl = addRow('owl-main', 'OWL platform')
     const rowOldBranch = addRow('old-b1', '分支 · 彩票尾部假设因子的拆分与重构')
     const rowNewBranch = addRow('child-taonex', '分支 · 量化平台架构优化与重构', true)
-    mainPage.doc.body.append(convList)
+    mainPage.doc.body.append(nbNav, convList)
 
     const mainWin = {
       top: null,
       innerWidth: 1440,
       innerHeight: 900,
       addEventListener: () => {},
+      removeEventListener: () => {},
       getSelection: () => ({rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {}}),
       getComputedStyle: el => el.style
     }
     mainWin.top = mainWin
-    // Add getElementById support for fold bar lookup
-    mainPage.doc.getElementById = id => mainPage.doc.querySelector('#' + id)
 
-    vm.runInNewContext(geminiCode, {
-      window: mainWin,
-      document: mainPage.doc,
-      location: mainPage.locationObj,
-      chrome: {
-        runtime: {id: 'acwe2e', sendMessage: msg => sendFromTab(1, msg), onMessage: {addListener: () => {}}},
-        storage: {onChanged: {addListener: () => {}}}
-      },
-      crypto,
-      TextEncoder,
-      MutationObserver: class { observe() {} disconnect() {} },
-      InputEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-      KeyboardEvent: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-      Event: class { constructor(type, init = {}) { Object.assign(this, {type}, init) } },
-      getComputedStyle: el => el.style,
-      getSelection: mainWin.getSelection,
-      innerWidth: 1440,
-      innerHeight: 900,
-      navigator: {clipboard: {writeText: async () => {}}},
-      setTimeout,
-      clearTimeout,
-      setInterval: (fn, ms) => { const id = setInterval(fn, ms); intervals.push(id); return id },
-      clearInterval
+    runGeminiInVm(mainWin, mainPage.doc, mainPage.locationObj, {
+      runtime: {id: 'acwe2e', sendMessage: msg => sendFromTab(1, msg), onMessage: {addListener: () => {}}},
+      storage: {onChanged: {addListener: () => {}}}
     })
 
     await new Promise(r => setTimeout(r, 700))
 
-    // Main conversations remain visible; cluttered branch conversations are folded!
     assert.notEqual(rowMain.item.style.display, 'none', 'Active/main conversation remains visible')
     assert.notEqual(rowOwl.item.style.display, 'none', 'Other main conversation remains visible')
     assert.equal(rowOldBranch.item.style.display, 'none', 'Legacy 分支 · ... row is neatly folded')
     assert.equal(rowNewBranch.item.style.display, 'none', 'Tracked side-branch row is neatly folded')
-    const foldBar = mainPage.doc.getElementById('acw-sidebar-fold-bar')
-    assert.ok(foldBar, 'Collapsible branch summary pill mounted in left sidebar')
-    assert.match(foldBar.textContent, /已折叠收纳 2 条侧边分支/)
+    assert.notEqual(nbTaoQuant.style.display, 'none', 'Notebooks section links are NEVER folded or hidden')
+    assert.equal(stores.local.notebooks?.length, 2, 'TaoQuant and Taonex Notebooks automatically synced to Side Panel')
+    assert.equal(stores.local.notebooks[0].title, 'TaoQuant')
 
-    // Official Gemini rename executed automatically with [分支·原对话] prefix!
+    const foldBar = mainPage.doc.getElementById('acw-sidebar-fold-bar')
+    assert.ok(foldBar)
+    assert.match(foldBar.textContent, /已折叠收纳 2 条侧边分支/)
     assert.equal(officialRenamedTo, '[分支·量化平台架构优化与重构] 帮我放行 Taonex 权限并查一下 edinet key 在哪？')
     assert.equal(stores.local.nodes.find(n => n.id === nodeId).renamed, true)
-
-    // Clicking the fold bar expands the folded side branches on demand
     foldBar.click()
     assert.equal(rowNewBranch.item.style.display, '', 'Clicking fold pill expands side branches')
+
+    // =========================================================================
+    // 3. Notebook Side-Conversation E2E #1:
+    // Capturing from Gemini Web Notebook (/notebook/<uuid>) in default Side Panel
+    // 'embed' mode -> opens Notebook directly in Side Panel, skips pre-hydration
+    // .children-not-ready dummy editor, auto-sends & syncs Notebook answer!
+    // =========================================================================
+    await new Promise(r => workerListener({type: 'setSettings', settings: {openMode: 'embed'}}, {url: 'chrome-extension://acwe2e/panel.html'}, r))
+    const nbUrl = 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294'
+    tabs.get(1).url = nbUrl
+
+    const nbCap = await sendFromTab(1, {
+      type: 'capture',
+      parentTitle: 'TaoQuant',
+      notebookUrl: nbUrl,
+      notebookTitle: 'TaoQuant',
+      quote: '彩票尾部假设因子拆分方案',
+      role: 'answer',
+      anchor: '',
+      question: '夜盘与日盘截面如何对齐？',
+      useNotebook: true,
+      launch: true
+    })
+    assert.equal(nbCap.value.opened, 'embed')
+    assert.equal(nbCap.value.embedUrl, nbUrl)
+
+    // Mount Side Panel embedded iframe on /notebook/<uuid> with pre-hydration .children-not-ready editor first
+    const nbEmbed = createMiniDocument(nbUrl)
+    const projWin = nbEmbed.doc.createElement('project-chat-window')
+    const h1 = nbEmbed.doc.createElement('h1'); h1.textContent = 'TaoQuant'
+    const settlingWrap = nbEmbed.doc.createElement('div'); settlingWrap.setAttribute('class', 'children-not-ready')
+    const dummyEd = nbEmbed.doc.createElement('div'); dummyEd.setAttribute('class', 'ql-editor'); dummyEd.setAttribute('contenteditable', 'true')
+    settlingWrap.append(dummyEd)
+    projWin.append(h1, settlingWrap)
+    nbEmbed.doc.body.append(projWin)
+
+    // Hydrate real Notebook composer 250ms later
+    setTimeout(() => {
+      settlingWrap.remove()
+      const nbRich = nbEmbed.doc.createElement('rich-textarea')
+      const nbEd = nbEmbed.doc.createElement('div')
+      nbEd.setAttribute('class', 'ql-editor')
+      nbEd.setAttribute('contenteditable', 'true')
+      nbRich.append(nbEd)
+
+      const sendWrap = nbEmbed.doc.createElement('div')
+      sendWrap.setAttribute('class', 'send-button submit')
+      const nbSend = nbEmbed.doc.createElement('button')
+      nbSend.setAttribute('aria-label', '发送')
+      nbSend.onclick = () => {
+        assert.match(nbEd.innerText, /夜盘与日盘截面如何对齐/)
+        nbEd.replaceChildren()
+        nbEmbed.locationObj.setPath('/app/nb-chat-taoquant-1')
+        const mr = nbEmbed.doc.createElement('model-response')
+        const mc = nbEmbed.doc.createElement('message-content')
+        const rp = nbEmbed.doc.createElement('p')
+        rp.textContent = '根据 TaoQuant Notebook 资料库：夜盘归属下一交易日 T，与日盘在 15:00 截面统一对齐。'
+        mc.append(rp)
+        mr.append(mc)
+        projWin.append(mr)
+      }
+      sendWrap.append(nbSend)
+      projWin.append(nbRich, sendWrap)
+    }, 250)
+
+    const embedWin1 = {
+      top: {}, // Subframe inside Side Panel!
+      innerWidth: 420,
+      innerHeight: 780,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getSelection: () => ({rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {}}),
+      getComputedStyle: el => el.style
+    }
+    runGeminiInVm(embedWin1, nbEmbed.doc, nbEmbed.locationObj, {
+      runtime: {
+        id: 'acwe2e',
+        sendMessage: msg => sendFromEmbed(nbEmbed.locationObj.href, msg),
+        onMessage: {addListener: () => {}}
+      },
+      storage: {onChanged: {addListener: () => {}}}
+    }, nbEmbed.observers)
+
+    const nbDeadline = Date.now() + 6000
+    while (Date.now() < nbDeadline && stores.local.nodes.find(n => n.id === nbCap.value.id)?.status !== 'done') {
+      await new Promise(r => setTimeout(r, 150))
+    }
+    const doneNbNode = stores.local.nodes.find(n => n.id === nbCap.value.id)
+    assert.equal(doneNbNode.status, 'done', 'Notebook side conversation completed inside Side Panel')
+    assert.equal(doneNbNode.project, 'TaoQuant')
+    assert.equal(doneNbNode.chatTitle, '[分支·TaoQuant] 夜盘与日盘截面如何对齐？')
+    assert.equal(doneNbNode.url, 'https://gemini.google.com/app/nb-chat-taoquant-1')
+    assert.match(doneNbNode.note, /15:00 截面统一对齐/)
+
+    // =========================================================================
+    // 4. Notebook Side-Conversation E2E #2:
+    // Saved chat (/app/<chatId>) inside an active Notebook where "Branch in new chat"
+    // is NOT offered in the ⋮ menu -> automatically falls back to Notebook side chat!
+    // =========================================================================
+    tabs.get(1).url = 'https://gemini.google.com/app/nb-parent-chat'
+    const noForkQuote = 'TaoQuant 因子库当前包含 42 个实盘因子。'
+    const noForkHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(noForkQuote)))
+    const noForkAnchor = Array.from(noForkHash).join('-')
+
+    const fbCap = await sendFromTab(1, {
+      type: 'capture',
+      parentTitle: 'TaoQuant 因子盘点',
+      notebookUrl: nbUrl,
+      notebookTitle: 'TaoQuant',
+      quote: noForkQuote,
+      role: 'answer',
+      anchor: noForkAnchor,
+      question: '其中高频因子有几个？',
+      useNotebook: false,
+      launch: true
+    })
+    assert.equal(fbCap.value.embedUrl, 'https://gemini.google.com/app/nb-parent-chat')
+
+    // First load in Side Panel: /app/nb-parent-chat whose ⋮ menu has NO "Branch in new chat"
+    const fbEmbed1 = createMiniDocument('https://gemini.google.com/app/nb-parent-chat')
+    const fbMr = fbEmbed1.doc.createElement('model-response')
+    const fbMc = fbEmbed1.doc.createElement('message-content')
+    const fbP = fbEmbed1.doc.createElement('p'); fbP.textContent = noForkQuote
+    fbMc.append(fbP)
+    const fbMore = fbEmbed1.doc.createElement('button')
+    fbMore.setAttribute('aria-label', '更多选项')
+    fbMore.onclick = () => {
+      const menu = fbEmbed1.doc.createElement('div')
+      menu.setAttribute('role', 'menu')
+      const copyOnly = fbEmbed1.doc.createElement('button')
+      copyOnly.setAttribute('role', 'menuitem')
+      copyOnly.textContent = '复制'
+      menu.append(copyOnly)
+      fbEmbed1.doc.body.append(menu)
+    }
+    fbMr.append(fbMc, fbMore)
+    fbEmbed1.doc.body.append(fbMr)
+
+    runGeminiInVm(embedWin1, fbEmbed1.doc, fbEmbed1.locationObj, {
+      runtime: {
+        id: 'acwe2e',
+        sendMessage: msg => sendFromEmbed(fbEmbed1.locationObj.href, msg),
+        onMessage: {addListener: () => {}}
+      },
+      storage: {onChanged: {addListener: () => {}}}
+    }, fbEmbed1.observers)
+
+    // Wait for auto-fallback to redirect Side Panel embedView to TaoQuant Notebook URL!
+    const fbRedirectDeadline = Date.now() + 4000
+    while (Date.now() < fbRedirectDeadline && stores.session.embedView?.url !== nbUrl) {
+      await new Promise(r => setTimeout(r, 120))
+    }
+    assert.equal(stores.session.embedView?.url, nbUrl, 'Automatically fell back to TaoQuant Notebook URL when native branch item was absent')
+    assert.equal(stores.session['job:embed']?.mode, 'notebook')
   } finally {
     intervals.forEach(clearInterval)
   }

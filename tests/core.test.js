@@ -17,14 +17,40 @@ test('canonical links retain the account path, strip query & hash', () => {
   assert.equal(route(source).home, 'https://gemini.google.com/u/1/app')
 })
 
-test('Gemini Notebook addresses keep the notebook id and account home', () => {
+test('Gemini Notebook, Notebook sub-chat, Gem, and notebook.google.com addresses route cleanly', () => {
   const notebook = 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294'
   assert.equal(route(notebook + '?hl=en-GB#top').url, notebook)
   assert.equal(route(notebook).id, '4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294')
+  assert.equal(route(notebook).kind, 'notebook')
+  assert.equal(route(notebook).isWorkspace, true)
+  assert.equal(route(notebook).notebookUrl, notebook)
   assert.equal(route(notebook).home, 'https://gemini.google.com/app')
-  assert.equal(route('https://gemini.google.com/u/1/notebook/nb-1').home, 'https://gemini.google.com/u/1/app')
-  assert.equal(route('https://gemini.google.com/u/1/notebook/nb-1').url,
-    'https://gemini.google.com/u/1/notebook/nb-1')
+
+  const acctNb = route('https://gemini.google.com/u/1/notebook/nb-1')
+  assert.equal(acctNb.home, 'https://gemini.google.com/u/1/app')
+  assert.equal(acctNb.url, 'https://gemini.google.com/u/1/notebook/nb-1')
+  assert.equal(acctNb.notebookLmUrl, 'https://notebook.google.com/u/1/notebook/nb-1')
+
+  const nbSubChat = route('https://gemini.google.com/u/1/notebook/nb-1/chat-99?hl=zh')
+  assert.equal(nbSubChat.kind, 'notebook-chat')
+  assert.equal(nbSubChat.isWorkspace, false)
+  assert.equal(nbSubChat.id, 'chat-99')
+  assert.equal(nbSubChat.notebookUrl, 'https://gemini.google.com/u/1/notebook/nb-1')
+
+  const standaloneNb = route('https://notebook.google.com/u/1/notebook/nb-1?authuser=1')
+  assert.equal(standaloneNb.kind, 'notebooklm')
+  assert.equal(standaloneNb.isWorkspace, true)
+  assert.equal(standaloneNb.notebookUrl, 'https://gemini.google.com/u/1/notebook/nb-1')
+  assert.equal(standaloneNb.home, 'https://gemini.google.com/u/1/app')
+
+  const legacyNbLm = route('https://notebooklm.google.com/notebook/nb-legacy')
+  assert.equal(legacyNbLm.kind, 'notebooklm')
+  assert.equal(legacyNbLm.notebookUrl, 'https://gemini.google.com/notebook/nb-legacy')
+
+  const gemChat = route('https://gemini.google.com/gem/my-gem/c-88')
+  assert.equal(gemChat.kind, 'gem-chat')
+  assert.equal(gemChat.isWorkspace, false)
+  assert.equal(gemChat.id, 'c-88')
 })
 
 test('deny other origins, credentials, ports and unsupported routes', () => {
@@ -33,7 +59,7 @@ test('deny other origins, credentials, ports and unsupported routes', () => {
     'https://user@chatgpt.com/', 'https://chatgpt.com:8443/', 'javascript:alert(1)',
     'https://gemini.google.com/share/thing', 'https://example.com/c/id', 'https://chatgpt.com/c/x/more',
     'https://gemini.google.com/notebooks/view', 'https://gemini.google.com/notebooks/create',
-    'https://gemini.google.com/notebook/', 'https://notebook.google.com/notebook/nb-1'
+    'https://gemini.google.com/notebook/', 'https://notebook.google.com/notebook/'
   ]) assert.equal(route(addr), null)
 })
 
@@ -46,13 +72,23 @@ test('SPA capture prefers the live tab URL over the first document URL, while su
     'https://gemini.google.com/app/embedded-child')
 })
 
-test('requires a persistent parent and bounded selection, supports inline question', () => {
+test('requires a persistent parent and bounded selection, supports inline question and Notebook metadata', () => {
   for (const quote of ['', 'x'.repeat(12001)])
     assert.throws(() => branch([], {source, quote}), /选段长度异常/)
   assert.throws(() => branch([], {source: route(source).home, quote: '短选段'}), /无法识别会话地址/)
   const quick = branch([], {source: 'https://gemini.google.com/app/parent', quote: '长段原文', question: '这个 key 在哪找？'})
   assert.equal(quick.question, '这个 key 在哪找？')
   assert.equal(quick.title, '这个 key 在哪找？')
+
+  const nbNode = branch([], {
+    source: 'https://notebook.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294',
+    notebookTitle: 'TaoQuant - Gemini Notebook',
+    quote: '多因子尾部假设检验',
+    question: '这个因子在夜盘怎么对齐？'
+  })
+  assert.equal(nbNode.notebookUrl, 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294')
+  assert.equal(nbNode.project, 'TaoQuant')
+  assert.equal(nbNode.chatTitle, '[分支·TaoQuant] 这个因子在夜盘怎么对齐？')
 })
 
 test('settings default to Side Panel embed view, branch prefix renaming, sidebar folding, and full permission auto-approve', () => {
@@ -88,7 +124,6 @@ test('branch titles get clean [分支·原对话] prefix without double-stacking
 })
 
 test('permission matcher approves 2-button, 3-button, and 4-button collapsed Gemini/Taonex cards cleanly', () => {
-  // 2-button terminal network / local folder / continue cards (ZH & EN)
   assert.equal(matchApprovalGroup(['拒绝', '允许'], 'always'), 1)
   assert.equal(matchApprovalGroup(['Deny', 'Allow'], 'once'), 1)
   assert.equal(matchApprovalGroup(['Cancel', 'Allow'], 'always'), 1)
@@ -96,13 +131,11 @@ test('permission matcher approves 2-button, 3-button, and 4-button collapsed Gem
   assert.equal(matchApprovalGroup(['停止', '继续'], 'always'), 1)
   assert.equal(matchApprovalGroup(['Stop', 'Continue'], 'once'), 1)
 
-  // 3-button MCP / Connected Apps cards (ZH, ZH-TW & EN)
   assert.equal(matchApprovalGroup(['不允许', '允许一次', '始终允许'], 'always'), 2)
   assert.equal(matchApprovalGroup(['不允许', '允许一次', '始终允许'], 'once'), 1)
   assert.equal(matchApprovalGroup(["Don't allow", 'Allow once', 'Always allow'], 'always'), 2)
   assert.equal(matchApprovalGroup(['Don\u2019t allow', 'Allow once', 'Always allow'], 'once'), 1)
 
-  // 4-button collapsed MCP card with leading details disclosure button + tab_stop_ IDs
   assert.equal(
     matchApprovalGroup(['查看工具调用详情：taonex_ssh_exec', 'tab_stop_不允许', 'tab_stop_允许一次', 'tab_stop_始终允许'], 'always'),
     3
@@ -128,9 +161,15 @@ test('permission matcher strictly rejects off policy, destructive modals, and ge
   assert.equal(matchApprovalGroup(['a', 'b', 'c', 'd', '拒绝', '允许'], 'always'), -1)
 })
 
-test('refuses parent, duplicate child, different account, wrong site and blank', () => {
-  for (const url of [source, linked.url, source.replace('/1/', '/2/'), route(source).home, 'https://chatgpt.com/c/test'])
-    assert.throws(() => validateChild([linked], root, url, 'Gemini'))
+test('refuses parent, duplicate child, different account, wrong site, workspace root and blank', () => {
+  for (const url of [
+    source,
+    linked.url,
+    source.replace('/1/', '/2/'),
+    route(source).home,
+    'https://gemini.google.com/u/1/notebook/nb-workspace',
+    'https://chatgpt.com/c/test'
+  ]) assert.throws(() => validateChild([linked], root, url, 'Gemini'))
   assert.equal(validateChild([root], root, linked.url, 'Gemini'), linked.url)
 })
 
@@ -150,15 +189,19 @@ test('handoff contains only opt-in text, no source or metadata', () => {
 
 test('extension capabilities and destinations are closed by default', () => {
   const manifest = JSON.parse(readFileSync('extension/manifest.json'))
-  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*'])
+  assert.deepEqual(manifest.host_permissions, [
+    'https://gemini.google.com/*',
+    'https://notebook.google.com/*',
+    'https://notebooklm.google.com/*'
+  ])
   assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest', 'scripting'])
   assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/)
-  assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/gemini\.google\.com/)
+  assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/gemini\.google\.com https:\/\/notebook\.google\.com https:\/\/notebooklm\.google\.com/)
   for (const file of readdirSync('extension').filter(x => /\.(js|html)$/.test(x))) {
     const code = readFileSync('extension/' + file, 'utf8')
     assert.doesNotMatch(code, /\b(fetch|XMLHttpRequest|WebSocket|eval|sendBeacon|innerHTML)\b/)
     for (const [, host] of code.matchAll(/https?:\/\/([\w.-]+)/g))
-      assert.ok(['gemini.google.com', 'chatgpt.com'].includes(host), host)
+      assert.ok(['gemini.google.com', 'notebook.google.com', 'notebooklm.google.com', 'chatgpt.com'].includes(host), host)
   }
 })
 

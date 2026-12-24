@@ -32,6 +32,8 @@ export function cleanParentTitle(raw) {
   if (typeof raw !== 'string') return ''
   let t = raw
     .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
+    .replace(/\s*[-–—|·]\s*Gemini\s+Notebook\s*$/i, '')
+    .replace(/\s*[-–—|·]\s*NotebookLM\s*$/i, '')
     .replace(/\s*[-–—|·]\s*Gemini\s*$/i, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -45,13 +47,13 @@ export function cleanParentTitle(raw) {
       .replace(/^(?:分支|侧边分支|Branch)\s*[·•:\-–—]\s*/i, '')
       .trim()
   }
-  if (/^(Google\s+Gemini|Gemini|New\s+chat|新对话|新對話)$/i.test(t)) return ''
+  if (/^(Google\s+Gemini|Gemini|Gemini\s+Notebook|NotebookLM|New\s+chat|新对话|新對話)$/i.test(t)) return ''
   return t.slice(0, 60)
 }
 
 export function formatBranchChatTitle(node, prefix = '分支') {
   const tag = (typeof prefix === 'string' && prefix.trim() ? prefix.trim() : '分支').replace(/[\[\]]/g, '').slice(0, 12)
-  const parentShort = cleanParentTitle(node?.parentTitle || '').slice(0, 12)
+  const parentShort = cleanParentTitle(node?.parentTitle || node?.notebookTitle || '').slice(0, 12)
   const topicRaw = (node?.question || node?.title || node?.quote || '')
     .replace(/\s+/g, ' ')
     .replace(/^\[(?:分支|侧边|侧边分支|Branch)[^\]]*\]\s*/i, '')
@@ -129,30 +131,114 @@ export function matchApprovalGroup(rawLabels, policy = 'always') {
   return -1
 }
 
-// Persist only canonical, restorable chat addresses. Never store query parameters.
+// Persist only canonical, restorable chat and Notebook addresses. Never store query parameters.
 export function route(raw) {
   let url
   try { url = new URL(raw) } catch { return null }
   if (url.username || url.password) return null
   const gem = url.origin === 'https://gemini.google.com'
-  if (!gem && url.origin !== 'https://chatgpt.com') return null
+  const nblm = url.origin === 'https://notebook.google.com' || url.origin === 'https://notebooklm.google.com'
+  if (!gem && !nblm && url.origin !== 'https://chatgpt.com') return null
+
+  if (nblm) {
+    const nbMatch = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)\/?$/)
+    if (nbMatch) {
+      const prefix = nbMatch[1] || ''
+      const notebookId = nbMatch[2]
+      return {
+        home: 'https://gemini.google.com' + prefix + '/app',
+        id: notebookId,
+        notebookId,
+        notebookUrl: 'https://gemini.google.com' + prefix + '/notebook/' + notebookId,
+        notebookLmUrl: 'https://notebook.google.com' + prefix + '/notebook/' + notebookId,
+        kind: 'notebooklm',
+        isWorkspace: true,
+        site: 'Gemini',
+        url: url.origin + prefix + '/notebook/' + notebookId
+      }
+    }
+    const homeMatch = url.pathname.match(/^(\/u\/\d+)?\/?$/)
+    if (homeMatch) {
+      const prefix = homeMatch[1] || ''
+      return {
+        home: 'https://gemini.google.com' + prefix + '/app',
+        id: undefined,
+        kind: 'notebooklm-home',
+        isWorkspace: true,
+        site: 'Gemini',
+        url: url.origin + prefix + '/'
+      }
+    }
+    return null
+  }
+
   if (gem) {
-    const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)\/?$/)
+    const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)(?:\/(?:app\/)?([\w-]+))?\/?$/)
     if (notebook) {
       const prefix = notebook[1] || ''
-      const id = notebook[2]
-      return { home: url.origin + prefix + '/app', id, site: 'Gemini',
-        url: url.origin + prefix + '/notebook/' + id }
+      const notebookId = notebook[2]
+      const chatId = notebook[3]
+      const notebookUrl = url.origin + prefix + '/notebook/' + notebookId
+      const notebookLmUrl = 'https://notebook.google.com' + prefix + '/notebook/' + notebookId
+      if (chatId) {
+        return {
+          home: url.origin + prefix + '/app',
+          id: chatId,
+          notebookId,
+          notebookUrl,
+          notebookLmUrl,
+          kind: 'notebook-chat',
+          isWorkspace: false,
+          site: 'Gemini',
+          url: notebookUrl + '/' + chatId
+        }
+      }
+      return {
+        home: url.origin + prefix + '/app',
+        id: notebookId,
+        notebookId,
+        notebookUrl,
+        notebookLmUrl,
+        kind: 'notebook',
+        isWorkspace: true,
+        site: 'Gemini',
+        url: notebookUrl
+      }
+    }
+
+    const gemRoute = url.pathname.match(/^(\/u\/\d+)?\/gem\/([\w-]+)(?:\/([\w-]+))?\/?$/)
+    if (gemRoute) {
+      const prefix = gemRoute[1] || ''
+      const gemId = gemRoute[2]
+      const chatId = gemRoute[3]
+      const gemUrl = url.origin + prefix + '/gem/' + gemId
+      return {
+        home: url.origin + prefix + '/app',
+        id: chatId || gemId,
+        gemId,
+        gemUrl,
+        kind: chatId ? 'gem-chat' : 'gem',
+        isWorkspace: !chatId,
+        site: 'Gemini',
+        url: chatId ? gemUrl + '/' + chatId : gemUrl
+      }
     }
   }
+
   const match = url.pathname.match(gem
     ? /^(\/u\/\d+)?\/app(?:\/([\w-]+))?\/?$/
     : /^()(?:\/c\/([\w-]+))?\/?$/)
   if (!match) return null
   const home = url.origin + (gem ? (match[1] || '') + '/app' : '/')
   const id = match[2]
-  return { home, id, site: gem ? 'Gemini' : 'ChatGPT',
-    url: id ? home + (gem ? '/' : 'c/') + id : home }
+  return {
+    home,
+    id,
+    kind: 'chat',
+    isWorkspace: false,
+    site: gem ? 'Gemini' : 'ChatGPT',
+    url: id ? home + (gem ? '/' : 'c/') + id : home
+  }
 }
 
 // MV3 sender.url stays on the document's first URL after Gemini SPA navigations.
@@ -165,12 +251,12 @@ export function pageUrl(sender) {
 export function validateChild(nodes, node, address, site) {
   const next = route(address)
   const from = route(node.source)
-  if (!next?.id || next.site !== site) throw Error('请提供有效的官方会话链接')
+  if (!next?.id || next.isWorkspace || next.site !== site) throw Error('请提供有效的官方会话链接')
   if (site === 'Gemini' && from?.site === site && next.home !== from.home)
     throw Error('Google 账号路径已变化，请检查账号')
   if (nodes.some(n => [n.url, n.source].some(link => {
     const r = route(link)
-    return r?.site === next.site && r.id === next.id
+    return r?.site === next.site && !r.isWorkspace && r.id === next.id
   }))) throw Error('该会话已在树中，请选择独立的新会话')
   return next.url
 }
@@ -183,18 +269,27 @@ export function branch(nodes, capture, id = crypto.randomUUID()) {
   const question = typeof capture.question === 'string' ? capture.question.trim().slice(0, 8000) : ''
   const titleBase = (question || quote).replace(/\s+/g, ' ').slice(0, 40)
   const parent = nodes.find(n => n.url === src.url)
-  const parentTitle = cleanParentTitle(capture.parentTitle || parent?.parentTitle || parent?.title || '')
+
+  const capNb = capture.notebookUrl ? route(capture.notebookUrl) : null
+  const notebookUrl = src.notebookUrl ||
+    (capNb?.notebookUrl && capNb.home === src.home ? capNb.notebookUrl : '') ||
+    parent?.notebookUrl || ''
+  const notebookTitle = cleanParentTitle(capture.notebookTitle || parent?.notebookTitle || '')
+  const parentTitle = cleanParentTitle(capture.parentTitle || notebookTitle || parent?.parentTitle || parent?.title || '')
+
   const node = {
     id,
     parent: parent?.id || null,
     parentTitle,
+    notebookUrl,
+    notebookTitle,
     source: src.url,
     url: '',
     quote,
     title: titleBase,
     chatTitle: '',
     renamed: false,
-    project: parent?.project || '',
+    project: parent?.project || notebookTitle || '',
     role: capture.role === 'user' ? 'user' : 'answer',
     anchor: capture.anchor || '',
     question,

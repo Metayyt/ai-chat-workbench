@@ -7,10 +7,11 @@ const $ = id => document.getElementById(id)
 const {local, session} = chrome.storage
 const windowId = (await chrome.windows.getCurrent()).id
 const key = 'focus:' + windowId
-let nodes = [], library = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
+let nodes = [], library = [], notebooks = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
 let activeBranchTabs = {}
 let activeTab = 'tree'
 let activeEmbedNodeId = ''
+let currentEmbedUrl = ''
 
 const current = () => nodes.find(x => x.id === selected)
 const fields = ['title', 'question', 'context', 'note', 'project']
@@ -50,6 +51,9 @@ function switchTab(which) {
   $('chatTab').ariaPressed = String(isChat)
   $('libTab').ariaPressed = String(which === 'lib')
   $('setTab').ariaPressed = String(which === 'set')
+  if (isChat && !notebooks.length) {
+    discoverNotebooksFromTabs(false).catch(() => {})
+  }
 }
 
 function element(tag, text) {
@@ -61,7 +65,7 @@ function element(tag, text) {
 function nodeBadgeText(n) {
   if (n.status === 'answering') return '回答中…'
   if (n.status === 'done' || n.note?.trim()) return '已回答 ✓'
-  if (n.url) return route(n.url)?.site || '已关联'
+  if (n.url) return route(n.url)?.notebookId ? 'Notebook' : (route(n.url)?.site || '已关联')
   return '草稿'
 }
 
@@ -70,6 +74,58 @@ function updateChatNamePreview(n) {
   const preview = formatBranchChatTitle(n, settings.branchPrefix)
   $('chatNamePreview').hidden = !settings.autoRenameBranch
   $('chatNamePreview').textContent = '会话名标识：' + preview
+}
+
+function renderNotebooksUI() {
+  const strip = $('notebookPills')
+  const grid = $('emptyNbList')
+  strip.replaceChildren()
+  grid.replaceChildren()
+  const activeNbId = route(currentEmbedUrl)?.notebookId || ''
+
+  for (const nb of notebooks) {
+    const label = '📓 ' + (nb.title || 'Notebook')
+    const chip = element('button', label)
+    chip.className = 'nbChip' + (nb.id === activeNbId ? ' active' : '')
+    chip.title = '在侧边页面打开 Notebook：' + nb.title
+    chip.onclick = () => openDirectNotebook(nb.url, nb.title)
+    strip.append(chip)
+
+    const cardBtn = element('button', label)
+    cardBtn.className = 'nbChip'
+    cardBtn.onclick = () => openDirectNotebook(nb.url, nb.title)
+    grid.append(cardBtn)
+  }
+
+  if (!notebooks.length) {
+    const hint = element('span', '点右侧「↻ 同步」自动读取左侧 Gemini 的 Notebook')
+    hint.style.fontSize = '11.5px'
+    hint.style.color = '#6b7e75'
+    strip.append(hint)
+  }
+
+  const parsed = route(currentEmbedUrl)
+  if (parsed?.notebookId) {
+    $('toggleNbSurface').hidden = false
+    const isLm = parsed.kind === 'notebooklm'
+    $('toggleNbSurface').textContent = isLm ? '⇄ Gemini 对话' : '⇄ 资料引用视图'
+  } else {
+    $('toggleNbSurface').hidden = true
+  }
+}
+
+async function openDirectNotebook(url, title = '') {
+  const ev = await send('openDirectEmbed', {url, title})
+  showEmbed(ev.url, '', true, title ? '📓 ' + title + ' · 侧边对话' : '')
+}
+
+async function discoverNotebooksFromTabs(expand = false) {
+  const res = await send('discoverNotebooks', {expand})
+  if (Array.isArray(res?.notebooks)) {
+    notebooks = res.notebooks
+    renderNotebooksUI()
+  }
+  return res
 }
 
 function renderSettingsUI() {
@@ -103,26 +159,34 @@ function renderSettingsUI() {
   }
 }
 
-function showEmbed(url, nodeId = '', focusView = true) {
+function showEmbed(url, nodeId = '', focusView = true, customTitle = '') {
   if (!url) return
-  activeEmbedNodeId = nodeId || selected || ''
-  const n = nodes.find(x => x.id === activeEmbedNodeId) || current()
-  const label = n ? formatBranchChatTitle(n, settings.branchPrefix) : 'Gemini 侧边对话'
+  currentEmbedUrl = url
+  activeEmbedNodeId = nodeId || ''
+  const n = activeEmbedNodeId ? nodes.find(x => x.id === activeEmbedNodeId) : null
+  const parsed = route(url)
+  const matchedNb = parsed?.notebookId ? notebooks.find(x => x.id === parsed.notebookId) : null
+  const label = customTitle ||
+    (n ? formatBranchChatTitle(n, settings.branchPrefix) : '') ||
+    (matchedNb ? `📓 ${matchedNb.title} · 侧边对话` : 'Gemini 侧边对话')
   $('embedTitle').textContent = label
   $('embedEmpty').hidden = true
   $('embedFrame').hidden = false
   $('liveDot').hidden = false
   if ($('embedFrame').src !== url) $('embedFrame').src = url
+  renderNotebooksUI()
   if (focusView) switchTab('chat')
 }
 
 function hideEmbed() {
   activeEmbedNodeId = ''
+  currentEmbedUrl = ''
   $('embedFrame').src = 'about:blank'
   $('embedFrame').hidden = true
   $('embedEmpty').hidden = false
   $('embedTitle').textContent = '当前尚无活动侧边对话'
   $('liveDot').hidden = true
+  renderNotebooksUI()
   if (activeTab === 'chat') switchTab('tree')
   send('closeEmbed').catch(() => {})
 }
@@ -146,21 +210,30 @@ function list() {
   $('export').hidden = !nodes.length
   const q = $('search').value.toLowerCase().trim()
   for (const {item: n, depth} of flatten(nodes)) {
-    if (![n.quote, n.chatTitle, ...fields.map(f => n[f])].join(' ').toLowerCase().includes(q)) continue
+    if (![n.quote, n.chatTitle, n.notebookTitle, ...fields.map(f => n[f])].join(' ').toLowerCase().includes(q)) continue
     const b = element('button', '')
     b.style.paddingLeft = (10 + Math.min(depth, 6) * 14) + 'px'
     b.setAttribute('aria-current', n.id === selected)
-    b.append(element('i', depth ? '└' : '⑂'), element('span', n.title), element('small', nodeBadgeText(n)))
+    const icon = n.notebookUrl ? '📓' : (depth ? '└' : '⑂')
+    b.append(element('i', icon), element('span', n.title), element('small', nodeBadgeText(n)))
     b.onclick = () => select(n.id)
     box.append(b)
   }
   if (q && !box.children.length) box.append(element('p', '没有匹配的分支'))
-  $('projects').replaceChildren(...[...new Set(nodes.map(n => n.project).filter(Boolean))].map(s => element('option', s)))
+  const projNames = [...new Set([...nodes.map(n => n.project), ...notebooks.map(nb => nb.title)].filter(Boolean))]
+  $('projects').replaceChildren(...projNames.map(s => element('option', s)))
 }
 
 function status(n) {
+  const from = route(n.source)
+  const hasNb = Boolean(n.notebookUrl || from?.notebookUrl)
   $('launch').hidden = !!n.url
-  $('native').hidden = !n.anchor || n.role !== 'answer'
+  $('native').hidden = Boolean(from?.isWorkspace) || !n.anchor || n.role !== 'answer'
+  $('notebookLaunch').hidden = !hasNb
+  if (hasNb) {
+    const nbName = n.notebookTitle || notebooks.find(x => x.url === (n.notebookUrl || from?.notebookUrl))?.title || 'Notebook'
+    $('notebookLaunch').textContent = `📓 在 ${nbName.slice(0, 14)} 侧边对话中回答`
+  }
   $('resumeBar').hidden = !n.url
   const targetLabel = settings.openMode === 'embed' ? '在侧边页面打开分支' : '恢复 ' + (route(n.url)?.site || '') + ' 分支 ↗'
   $('resume').textContent = targetLabel
@@ -179,7 +252,11 @@ function select(id) {
   for (const f of fields) {
     if (document.activeElement !== $(f)) $(f).value = n[f] || ''
   }
-  $('site').textContent = route(n.source).site + ' / ' + (n.role === 'answer' ? '回答' : '提问')
+  const srcRoute = route(n.source)
+  const badgePrefix = (n.notebookUrl || srcRoute?.notebookId)
+    ? 'Notebook' + (n.notebookTitle ? ' · ' + n.notebookTitle.slice(0, 10) : '')
+    : (srcRoute?.site || 'Gemini')
+  $('site').textContent = badgePrefix + ' / ' + (n.role === 'answer' ? '回答' : '提问')
   $('quote').textContent = n.quote
   $('url').value = ''
   $('saved').textContent = n.status === 'answering' ? '侧边回答中…' : '已保存'
@@ -250,6 +327,33 @@ on('chatTab', () => switchTab('chat'))
 on('libTab', () => switchTab('lib'))
 on('setTab', () => switchTab('set'))
 on('backTree', () => switchTab('tree'))
+on('goSideChat', async () => {
+  switchTab('chat')
+  const res = await discoverNotebooksFromTabs(true).catch(() => null)
+  if (!currentEmbedUrl && res?.activeNotebook?.url) {
+    await openDirectNotebook(res.activeNotebook.url, res.activeNotebook.title)
+  }
+})
+
+on('openBlankEmbed', () => openDirectNotebook('https://gemini.google.com/app', '新空白会话'))
+on('refreshNotebooks', async () => {
+  const res = await discoverNotebooksFromTabs(true)
+  const count = res?.notebooks?.length || 0
+  toast(count ? `已同步 ${count} 个 Notebook` : '未检测到已打开的 Gemini 标签页或 Notebook')
+})
+on('openDirectNb', async () => {
+  const raw = $('directNbUrl').value.trim()
+  if (!raw) return toast('请粘贴 Gemini 或 Notebook 链接')
+  await openDirectNotebook(raw)
+  $('directNbUrl').value = ''
+})
+on('toggleNbSurface', async () => {
+  const parsed = route(currentEmbedUrl)
+  if (!parsed?.notebookId) return
+  const nextUrl = parsed.kind === 'notebooklm' ? parsed.notebookUrl : parsed.notebookLmUrl
+  const matchedNb = notebooks.find(x => x.id === parsed.notebookId)
+  await openDirectNotebook(nextUrl, matchedNb?.title || '')
+})
 
 $('modeBadge').onclick = async () => {
   const nextMode = settings.openMode === 'embed' ? 'tab' : 'embed'
@@ -274,8 +378,10 @@ $('permissionPolicy').onchange = () => updateSetting({permissionPolicy: $('permi
 on('closeEmbed', () => hideEmbed())
 on('popOutTab', async () => {
   const n = nodes.find(x => x.id === activeEmbedNodeId) || current()
+  const fallbackUrl = currentEmbedUrl
   hideEmbed()
   if (n?.url) await send('open', {id: n.id, mode: 'resume', forceTab: true})
+  else if (fallbackUrl) chrome.tabs.create({windowId, url: fallbackUrl, active: true})
 })
 
 on('new', () => { $('invalid').textContent = ''; $('manual').showModal() })
@@ -290,8 +396,8 @@ on('create', async () => {
   } catch (e) { $('invalid').textContent = e.message }
 })
 
-for (const mode of ['native', 'fresh', 'resume', 'parent']) {
-  on(mode, async () => {
+for (const [btnId, mode] of [['native', 'native'], ['notebookLaunch', 'notebook'], ['fresh', 'fresh'], ['resume', 'resume'], ['parent', 'parent']]) {
+  on(btnId, async () => {
     const res = await send('open', {mode})
     if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected, true)
   })
@@ -358,8 +464,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       if (!alreadyRunningSameNode) {
         showEmbed(ev.url, ev.nodeId, true)
       } else {
+        currentEmbedUrl = ev.url
         const n = nodes.find(x => x.id === ev.nodeId) || current()
         if (n) $('embedTitle').textContent = formatBranchChatTitle(n, settings.branchPrefix)
+        renderNotebooksUI()
         if (activeTab !== 'chat') switchTab('chat')
       }
     } else if (changes.embedView && !changes.embedView.newValue) {
@@ -370,6 +478,12 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
   }
   if (area === 'local') {
+    if (changes.notebooks) {
+      notebooks = changes.notebooks.newValue || []
+      renderNotebooksUI()
+      list()
+      if (current()) status(current())
+    }
     if (changes.nodes) {
       nodes = changes.nodes.newValue || []
       if (!current()) select(nodes[0]?.id)
@@ -403,12 +517,15 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
 const started = await send('getSettings')
 settings = normalizeSettings(started?.settings)
 stats = started?.stats || {approvedCount: 0}
+notebooks = Array.isArray(started?.notebooks) ? started.notebooks : []
 const initData = await local.get(['nodes', 'library'])
 nodes = initData.nodes || []
 library = initData.library || []
 await refreshTrackedTabs()
 renderSettingsUI()
+renderNotebooksUI()
 select((await session.get(key))[key])
 const initialEmbed = (await session.get('embedView')).embedView
 if (initialEmbed?.url && settings.openMode === 'embed') showEmbed(initialEmbed.url, initialEmbed.nodeId, true)
+discoverNotebooksFromTabs(false).catch(() => {})
 renderLibrary()

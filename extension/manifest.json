@@ -1,30 +1,42 @@
 {
   "manifest_version": 3,
   "name": "AI Chat Workbench",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "minimum_chrome_version": "116",
-  "description": "选中 Gemini 回答直接在右侧边栏内创建分支追问，自动添加分支前缀重命名、折叠左侧历史分支并自动放行工具权限。",
+  "description": "选中 Gemini 或 Gemini Notebook 内容直接在右侧边栏内分支回答，支持 Notebook 侧边对话、分支自动重命名、左侧历史折叠与工具权限自动放行。",
   "permissions": ["sidePanel", "storage", "declarativeNetRequest", "scripting"],
-  "host_permissions": ["https://gemini.google.com/*"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://notebook.google.com/*",
+    "https://notebooklm.google.com/*"
+  ],
   "background": {"service_worker": "worker.js", "type": "module"},
   "icons": {"16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png"},
   "action": {"default_title": "打开 AI Chat Workbench"},
   "side_panel": {"default_path": "panel.html"},
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://notebook.google.com/*",
+        "https://notebooklm.google.com/*"
+      ],
       "js": ["idle-shim.js"],
       "run_at": "document_start",
       "all_frames": true,
       "world": "MAIN"
     },
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://notebook.google.com/*",
+        "https://notebooklm.google.com/*"
+      ],
       "js": ["gemini.js"],
       "all_frames": true
     }
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; connect-src 'none'; object-src 'none'; frame-src https://gemini.google.com; base-uri 'none'"
+    "extension_pages": "default-src 'self'; connect-src 'none'; object-src 'none'; frame-src https://gemini.google.com https://notebook.google.com https://notebooklm.google.com; base-uri 'none'"
   }
 }
