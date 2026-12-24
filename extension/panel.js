@@ -1,190 +1,353 @@
-import {route, flatten, merge, compose, markdown, packet} from './core.js'
+import {route, flatten, merge, compose, markdown, packet, normalizeSettings, DEFAULT_SETTINGS} from './core.js'
 
-const $ = id=>document.getElementById(id)
-const {local,session} = chrome.storage
+const $ = id => document.getElementById(id)
+const {local, session} = chrome.storage
 const windowId = (await chrome.windows.getCurrent()).id
-const key = 'focus:'+windowId
-let nodes=[], library=[], selected, timer
-const current = ()=>nodes.find(x=>x.id===selected)
-const fields=['title','question','context','note','project']
+const key = 'focus:' + windowId
+let nodes = [], library = [], settings = {...DEFAULT_SETTINGS}, stats = {approvedCount: 0}, selected, timer
+let activeBranchTabs = {}
+
+const current = () => nodes.find(x => x.id === selected)
+const fields = ['title', 'question', 'context', 'note', 'project']
+
 function toast(text) {
-  $('toast').textContent=text
-  $('toast').hidden=false
+  $('toast').textContent = text
+  $('toast').hidden = false
   clearTimeout(timer)
-  timer=setTimeout(()=>$('toast').hidden=true,3500)
+  timer = setTimeout(() => { $('toast').hidden = true }, 3500)
 }
-async function send(type,props={}) {
-  const r = await chrome.runtime.sendMessage({type,id:selected,windowId,...props})
+
+async function send(type, props = {}) {
+  const r = await chrome.runtime.sendMessage({type, id: selected, windowId, ...props})
   if (r.error) throw Error(r.error)
   return r.value
 }
-function on(id,callback) {
-  $(id).onclick=async()=>{
-    $(id).disabled=true
-    try {await callback()} catch(e) {toast(e.message)}
-    finally {$(id).disabled=false}
+
+function on(id, callback) {
+  $(id).onclick = async () => {
+    $(id).disabled = true
+    try { await callback() } catch (e) { toast(e.message) }
+    finally { $(id).disabled = false }
   }
 }
-function tab(tree) {
-  $('tree').hidden=!tree
-  $('lib').hidden=tree
-  $('treeTab').ariaPressed=String(tree)
-  $('libTab').ariaPressed=String(!tree)
+
+function switchTab(which) {
+  $('tree').hidden = which !== 'tree'
+  $('lib').hidden = which !== 'lib'
+  $('settingsPane').hidden = which !== 'set'
+  $('treeTab').ariaPressed = String(which === 'tree')
+  $('libTab').ariaPressed = String(which === 'lib')
+  $('setTab').ariaPressed = String(which === 'set')
 }
-function element(tag,text) {
-  const el=document.createElement(tag)
-  el.textContent=text
+
+function element(tag, text) {
+  const el = document.createElement(tag)
+  el.textContent = text
   return el
 }
+
+function nodeBadgeText(n) {
+  if (n.status === 'answering') return '回答中…'
+  if (n.status === 'done' || n.note?.trim()) return '已回答 ✓'
+  if (n.url) return route(n.url)?.site || '已关联'
+  return '草稿'
+}
+
+function renderSettingsUI() {
+  const modeNames = {tab: 'Chrome 分页', embed: '侧栏分屏', popup: '独立侧窗'}
+  $('modeBadge').textContent = modeNames[settings.openMode] || 'Chrome 分页'
+  const permNames = {
+    always: '⚡ 全权限自动放行',
+    once: '⚡ 单次自动放行',
+    off: '手动确认权限'
+  }
+  $('permBadge').textContent = permNames[settings.permissionPolicy] || permNames.always
+  $('permBadge').className = 'pill ' + (settings.permissionPolicy === 'off' ? 'off' : 'ok')
+  $('approveStat').textContent = '已放行 ' + (Number(stats.approvedCount) || 0) + ' 次'
+
+  $('openMode').value = settings.openMode
+  $('backgroundTab').checked = Boolean(settings.backgroundTab)
+  $('autoSubmit').checked = Boolean(settings.autoSubmit)
+  $('autoCloseTab').checked = Boolean(settings.autoCloseTab)
+  $('permissionPolicy').value = settings.permissionPolicy
+
+  const targetLabel = settings.openMode === 'embed' ? '侧栏分屏' : settings.openMode === 'popup' ? '侧窗' : 'Chrome 分页'
+  $('native').textContent = settings.autoSubmit
+    ? `在${targetLabel}创建分支并自动回答 ↗`
+    : `在${targetLabel}创建 Gemini 原生分支 ↗`
+  if (current()) status(current())
+}
+
+function showEmbed(url, nodeId = '') {
+  if (!url) return
+  const n = nodes.find(x => x.id === nodeId) || current()
+  $('embedTitle').textContent = '侧栏分支 · ' + (n?.title || 'Gemini')
+  if ($('embedFrame').src !== url) $('embedFrame').src = url
+  $('embedBox').hidden = false
+}
+
+function hideEmbed() {
+  $('embedBox').hidden = true
+  $('embedFrame').src = 'about:blank'
+  send('closeEmbed').catch(() => {})
+}
+
+async function refreshTrackedTabs() {
+  const all = await session.get(null)
+  const map = {}
+  for (const [k, v] of Object.entries(all)) {
+    if (k.startsWith('branchTab:') && typeof v === 'number') {
+      map[k.slice('branchTab:'.length)] = v
+    }
+  }
+  activeBranchTabs = map
+  if (current()) status(current())
+}
+
 function list() {
-  const box=$('list')
+  const box = $('list')
   box.replaceChildren()
-  $('empty').hidden=!!nodes.length
-  $('export').hidden=!nodes.length
-  const q=$('search').value.toLowerCase().trim()
-  for (const {item:n,depth} of flatten(nodes)) {
-    if (![n.quote,...fields.map(f=>n[f])].join(' ').toLowerCase().includes(q)) continue
-    const b=element('button','')
-    b.style.paddingLeft=(10+Math.min(depth,6)*14)+'px'
-    b.setAttribute('aria-current',n.id===selected)
-    b.append(element('i',depth?'└':'⑂'),element('span',n.title),element('small',n.url?route(n.url).site:'草稿'))
-    b.onclick=()=>select(n.id)
+  $('empty').hidden = !!nodes.length
+  $('export').hidden = !nodes.length
+  const q = $('search').value.toLowerCase().trim()
+  for (const {item: n, depth} of flatten(nodes)) {
+    if (![n.quote, ...fields.map(f => n[f])].join(' ').toLowerCase().includes(q)) continue
+    const b = element('button', '')
+    b.style.paddingLeft = (10 + Math.min(depth, 6) * 14) + 'px'
+    b.setAttribute('aria-current', n.id === selected)
+    b.append(element('i', depth ? '└' : '⑂'), element('span', n.title), element('small', nodeBadgeText(n)))
+    b.onclick = () => select(n.id)
     box.append(b)
   }
-  if (q && !box.children.length) box.append(element('p','没有匹配的分支'))
-  $('projects').replaceChildren(...[...new Set(nodes.map(n=>n.project).filter(Boolean))].map(s=>element('option',s)))
+  if (q && !box.children.length) box.append(element('p', '没有匹配的分支'))
+  $('projects').replaceChildren(...[...new Set(nodes.map(n => n.project).filter(Boolean))].map(s => element('option', s)))
 }
+
 function status(n) {
-  $('launch').hidden=!!n.url
-  $('native').hidden=!n.anchor || n.role!=='answer'
-  $('resume').hidden=!n.url
-  $('resume').textContent='恢复 '+(route(n.url)?.site || '')+' 分支 ↗'
-  $('materialsTitle').textContent='补充资料'+(n.context?' · '+n.context.length+' 字符':'')
+  $('launch').hidden = !!n.url
+  $('native').hidden = !n.anchor || n.role !== 'answer'
+  $('resumeBar').hidden = !n.url
+  const targetLabel = settings.openMode === 'embed' ? '（侧栏分屏）' : settings.openMode === 'tab' ? '（Chrome 分页）' : ''
+  $('resume').textContent = '恢复 ' + (route(n.url)?.site || '') + ' 分支' + targetLabel + ' ↗'
+  $('liveTabActions').hidden = !activeBranchTabs[n.id]
+  $('materialsTitle').textContent = '补充资料' + (n.context ? ' · ' + n.context.length + ' 字符' : '')
 }
+
 function select(id) {
-  selected=id
-  if (!current()) selected=nodes[0]?.id
-  const n=current()
-  $('detail').hidden=!n
+  selected = id
+  if (!current()) selected = nodes[0]?.id
+  const n = current()
+  $('detail').hidden = !n
   list()
   if (!n) return
-  session.set({[key]:selected})
-  for (const f of fields) $(f).value=n[f]
-  $('site').textContent=route(n.source).site+' / '+(n.role==='answer'?'回答':'提问')
-  $('quote').textContent=n.quote
-  $('url').value=''
-  $('saved').textContent='已保存'
-  $('materials').open=!!n.context
+  session.set({[key]: selected})
+  for (const f of fields) {
+    if (document.activeElement !== $(f)) $(f).value = n[f] || ''
+  }
+  $('site').textContent = route(n.source).site + ' / ' + (n.role === 'answer' ? '回答' : '提问')
+  $('quote').textContent = n.quote
+  $('url').value = ''
+  $('saved').textContent = n.status === 'answering' ? '正在等待回答…' : '已保存'
+  $('materials').open = !!n.context
   status(n)
-  $('list').querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
+  $('list').querySelector('[aria-current=true]')?.scrollIntoView({block: 'nearest'})
 }
-let revision=0
+
+let revision = 0
 async function save(f) {
-  const value=$(f).value
-  const rev=++revision
-  $('saved').textContent='保存中'
+  const value = $(f).value
+  const rev = ++revision
+  $('saved').textContent = '保存中'
   try {
-    await send('save',{fields:{[f]:value}})
-    if (rev===revision) $('saved').textContent='已保存'
-  } catch(e) { $('saved').textContent='保存失败';toast(e.message) }
+    await send('save', {fields: {[f]: value}})
+    if (rev === revision) $('saved').textContent = '已保存'
+  } catch (e) {
+    $('saved').textContent = '保存失败'
+    toast(e.message)
+  }
 }
-for (const f of fields) $(f).oninput=()=>save(f)
-function download(name,text) {
-  const a=document.createElement('a')
-  a.href=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}))
-  a.download=name
+for (const f of fields) $(f).oninput = () => save(f)
+
+function download(name, text) {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}))
+  a.download = name
   a.click()
-  setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000)
 }
+
 function renderLibrary() {
   $('library').replaceChildren()
   for (const item of library) {
-    const card=element('article','')
-    const prompt=item.kind==='prompt'
-    const add=element('button',prompt?'加入追问':'加入补充资料')
-    const del=element('button','删除')
-    add.onclick=async()=>{
+    const card = element('article', '')
+    const prompt = item.kind === 'prompt'
+    const add = element('button', prompt ? '加入追问' : '加入补充资料')
+    const del = element('button', '删除')
+    add.onclick = async () => {
       if (!current()) return toast('请先创建一个分支')
-      const name=prompt?'question':'context'
-      const field=$(name)
-      const value=[field.value,item.text].filter(Boolean).join('\n\n')
-      if (value.length>field.maxLength) return toast('已超出长度限制')
-      field.value=value
+      const name = prompt ? 'question' : 'context'
+      const field = $(name)
+      const value = [field.value, item.text].filter(Boolean).join('\n\n')
+      if (value.length > field.maxLength) return toast('已超出长度限制')
+      field.value = value
       await save(name)
-      tab(true)
-      if (!prompt) $('materials').open=true
+      switchTab('tree')
+      if (!prompt) $('materials').open = true
       field.focus()
     }
-    del.onclick=()=>{if(confirm('从资料库删除此条目？'))send('remove',{id:item.id}).catch(e=>toast(e.message))}
-    card.append(element('b',prompt?'提示词':'资料'),element('p',item.text),add,del)
+    del.onclick = () => {
+      if (confirm('从资料库删除此条目？')) send('remove', {id: item.id}).catch(e => toast(e.message))
+    }
+    card.append(element('b', prompt ? '提示词' : '资料'), element('p', item.text), add, del)
     $('library').append(card)
   }
 }
 
-on('treeTab',()=>tab(true))
-on('libTab',()=>tab(false))
-on('new',()=>{$('invalid').textContent='';$('manual').showModal()})
-on('cancel',()=>$('manual').close())
-on('create',async()=>{
+async function updateSetting(patch) {
+  settings = await send('setSettings', {settings: patch})
+  renderSettingsUI()
+}
+
+on('treeTab', () => switchTab('tree'))
+on('libTab', () => switchTab('lib'))
+on('setTab', () => switchTab('set'))
+$('modeBadge').onclick = () => switchTab('set')
+$('permBadge').onclick = async () => {
+  const nextPolicy = settings.permissionPolicy === 'off' ? 'always' : 'off'
+  await updateSetting({permissionPolicy: nextPolicy})
+  toast(nextPolicy === 'always' ? '已开启默认全权限自动放行' : '已切换为手动确认权限')
+}
+
+$('openMode').onchange = () => updateSetting({openMode: $('openMode').value})
+$('backgroundTab').onchange = () => updateSetting({backgroundTab: $('backgroundTab').checked})
+$('autoSubmit').onchange = () => updateSetting({autoSubmit: $('autoSubmit').checked})
+$('autoCloseTab').onchange = () => updateSetting({autoCloseTab: $('autoCloseTab').checked})
+$('permissionPolicy').onchange = () => updateSetting({permissionPolicy: $('permissionPolicy').value})
+
+on('closeEmbed', () => hideEmbed())
+on('popOutTab', async () => {
+  const n = current()
+  hideEmbed()
+  if (n?.url) await send('open', {mode: 'resume', forceTab: true})
+})
+
+on('new', () => { $('invalid').textContent = ''; $('manual').showModal() })
+on('cancel', () => $('manual').close())
+on('create', async () => {
   try {
-    const id=await send('manual',{source:$('source').value,quote:$('passage').value})
+    const id = await send('manual', {source: $('source').value, quote: $('passage').value})
     $('manual').close()
-    $('source').value=$('passage').value=$('search').value=''
-    nodes=(await local.get('nodes')).nodes
+    $('source').value = $('passage').value = $('search').value = ''
+    nodes = (await local.get('nodes')).nodes
     select(id)
-  } catch(e) {$('invalid').textContent=e.message}
+  } catch (e) { $('invalid').textContent = e.message }
 })
-for (const mode of ['native','fresh','resume','parent']) on(mode,()=>send('open',{mode}))
-on('handoff',async()=>{
+
+for (const mode of ['native', 'fresh', 'resume', 'parent']) {
+  on(mode, async () => {
+    const res = await send('open', {mode})
+    if (res?.embedUrl) showEmbed(res.embedUrl, res.nodeId || selected)
+  })
+}
+
+on('pullClose', async () => {
+  const got = await send('pullAndClose')
+  await refreshTrackedTabs()
+  toast(got ? '已提取最新回答到结论并关闭分支分页' : '已关闭分支分页')
+})
+on('justClose', async () => {
+  await send('closeBranchTab')
+  await refreshTrackedTabs()
+  toast('已关闭分支分页')
+})
+
+on('handoff', async () => {
   await navigator.clipboard.writeText(compose(current()))
-  await send('open',{mode:'handoff'})
-  toast('请粘贴发送，随后手动关联新会话链接')
+  await send('open', {mode: 'handoff'})
+  toast('已复制追问并在新分页打开 ChatGPT')
 })
-on('link',()=>send('link',{url:$('url').value.trim()}))
-on('star',async()=>{await send('add',{text:current().quote,kind:'clip'});toast('已加入资料库')})
-on('copy',async()=>{await navigator.clipboard.writeText(compose(current()));toast('追问已复制')})
-on('merge',async()=>{
-  if (!current().note.trim()) return toast('请先填写分支结论')
+on('link', () => send('link', {url: $('url').value.trim()}))
+on('star', async () => { await send('add', {text: current().quote, kind: 'clip'}); toast('已加入资料库') })
+on('copy', async () => { await navigator.clipboard.writeText(compose(current())); toast('追问已复制') })
+on('merge', async () => {
+  if (!current().note.trim()) return toast('请先填写或等待分支结论')
   await navigator.clipboard.writeText(merge(current()))
-  await send('open',{mode:'parent'})
-  toast('结论已复制，请粘贴核对')
+  await send('open', {mode: 'parent'})
+  toast('结论已复制并切回原会话')
 })
-on('delete',async()=>{
+on('delete', async () => {
   if (confirm('删除本地记录和草稿？官方会话会保留。')) await send('delete')
 })
-on('export',()=>download('workbench.md',markdown(nodes)))
-on('packet',()=>download('context.json',JSON.stringify(packet(current()),null,2)))
-for (const id of ['add','prompt']) on(id,async()=>{
-  await send('add',{text:$('clip').value,kind:id})
-  $('clip').value=''
+on('export', () => download('workbench.md', markdown(nodes)))
+on('packet', () => download('context.json', JSON.stringify(packet(current()), null, 2)))
+for (const id of ['add', 'prompt']) on(id, async () => {
+  await send('add', {text: $('clip').value, kind: id})
+  $('clip').value = ''
 })
-on('import',()=>$('file').click())
-$('file').onchange=async()=>{
-  const file=$('file').files[0]
-  $('file').value=''
+on('import', () => $('file').click())
+$('file').onchange = async () => {
+  const file = $('file').files[0]
+  $('file').value = ''
   if (!file) return
-  if (!/\.(txt|md)$/i.test(file.name)||file.size>96000) return toast('请选择小于 96 KB 的 TXT 或 Markdown 文件')
-  const text=await file.text()
-  if (text.length>24000) return toast('请截取不超过 24000 字符的资料')
-  $('clip').value=text
+  if (!/\.(txt|md)$/i.test(file.name) || file.size > 96000) return toast('请选择小于 96 KB 的 TXT 或 Markdown 文件')
+  const text = await file.text()
+  if (text.length > 24000) return toast('请截取不超过 24000 字符的资料')
+  $('clip').value = text
 }
-$('search').oninput=list
+$('search').oninput = list
 
-chrome.storage.onChanged.addListener(async(changes,area)=>{
-  if (area==='session' && changes[key]?.newValue && changes[key].newValue!==selected) {
-    const id=changes[key].newValue
-    nodes=(await local.get('nodes')).nodes || []
-    $('search').value=''
-    tab(true)
-    select(id)
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area === 'session') {
+    if (changes[key]?.newValue && changes[key].newValue !== selected) {
+      const id = changes[key].newValue
+      nodes = (await local.get('nodes')).nodes || []
+      $('search').value = ''
+      switchTab('tree')
+      select(id)
+    }
+    if (changes.embedView?.newValue?.url) {
+      showEmbed(changes.embedView.newValue.url, changes.embedView.newValue.nodeId)
+    } else if (changes.embedView && !changes.embedView.newValue) {
+      $('embedBox').hidden = true
+    }
+    if (Object.keys(changes).some(k => k.startsWith('branchTab:'))) {
+      await refreshTrackedTabs()
+    }
   }
-  if (area==='local' && changes.nodes) {
-    nodes=changes.nodes.newValue
-    if (!current()) select(nodes[0]?.id)
-    else {list();status(current())}
+  if (area === 'local') {
+    if (changes.nodes) {
+      nodes = changes.nodes.newValue || []
+      if (!current()) select(nodes[0]?.id)
+      else {
+        if (document.activeElement !== $('note')) $('note').value = current().note || ''
+        $('saved').textContent = current().status === 'answering' ? '正在等待回答…' : '已保存'
+        list()
+        status(current())
+      }
+    }
+    if (changes.library) {
+      library = changes.library.newValue || []
+      renderLibrary()
+    }
+    if (changes.settings) {
+      settings = normalizeSettings(changes.settings.newValue)
+      renderSettingsUI()
+    }
+    if (changes.stats) {
+      stats = changes.stats.newValue || {approvedCount: 0}
+      renderSettingsUI()
+    }
   }
-  if (area==='local' && changes.library) { library=changes.library.newValue;renderLibrary() }
 })
-;({nodes=[],library=[]}=await local.get(['nodes','library']))
+
+const initData = await local.get(['nodes', 'library', 'settings', 'stats'])
+nodes = initData.nodes || []
+library = initData.library || []
+settings = normalizeSettings(initData.settings)
+stats = initData.stats || {approvedCount: 0}
+await refreshTrackedTabs()
+renderSettingsUI()
 select((await session.get(key))[key])
+const initialEmbed = (await session.get('embedView')).embedView
+if (initialEmbed?.url && settings.openMode === 'embed') showEmbed(initialEmbed.url, initialEmbed.nodeId)
 renderLibrary()

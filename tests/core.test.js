@@ -1,63 +1,153 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync, readdirSync} from 'node:fs'
-import {branch, route, compose, flatten, packet, markdown, validateChild} from '../extension/core.js'
+import {
+  branch, route, pageUrl, compose, flatten, packet, markdown, validateChild,
+  normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken
+} from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
-const root = branch([],{source,quote:'  开始研究  '},'first')
-const linked = {...root, url:'https://gemini.google.com/u/1/app/child',project:'物理'}
-test('canonical links retain the account path, strip query & hash',()=>{
-  assert.equal(route(source+'/?secret=1#fragment').url,source)
-  assert.equal(route('https://chatgpt.com/c/id-2').id,'id-2')
-  assert.equal(route(source).home,'https://gemini.google.com/u/1/app')
+const root = branch([], {source, quote: '  开始研究  '}, 'first')
+const linked = {...root, url: 'https://gemini.google.com/u/1/app/child', project: '物理'}
+
+test('canonical links retain the account path, strip query & hash', () => {
+  assert.equal(route(source + '/?secret=1#fragment').url, source)
+  assert.equal(route('https://chatgpt.com/c/id-2').id, 'id-2')
+  assert.equal(route(source).home, 'https://gemini.google.com/u/1/app')
 })
-test('deny other origins, credentials, ports and unsupported routes',()=>{
-  for (const addr of ['https://gemini.google.com.example.org/app/x','http://chatgpt.com/',
-    'https://user@chatgpt.com/','https://chatgpt.com:8443/','javascript:alert(1)',
-    'https://gemini.google.com/share/thing','https://example.com/c/id','https://chatgpt.com/c/x/more'])
-    assert.equal(route(addr),null)
+
+test('Gemini Notebook addresses keep the notebook id and account home', () => {
+  const notebook = 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294'
+  assert.equal(route(notebook + '?hl=en-GB#top').url, notebook)
+  assert.equal(route(notebook).id, '4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294')
+  assert.equal(route(notebook).home, 'https://gemini.google.com/app')
+  assert.equal(route('https://gemini.google.com/u/1/notebook/nb-1').home, 'https://gemini.google.com/u/1/app')
+  assert.equal(route('https://gemini.google.com/u/1/notebook/nb-1').url,
+    'https://gemini.google.com/u/1/notebook/nb-1')
 })
-test('requires a persistent parent and bounded selection',()=>{
-  for (const quote of ['','x'.repeat(12001)]) assert.throws(()=>branch([],{source,quote}))
-  assert.throws(()=>branch([],{source:route(source).home,quote:'x'}))
+
+test('deny other origins, credentials, ports and unsupported routes', () => {
+  for (const addr of [
+    'https://gemini.google.com.example.org/app/x', 'http://chatgpt.com/',
+    'https://user@chatgpt.com/', 'https://chatgpt.com:8443/', 'javascript:alert(1)',
+    'https://gemini.google.com/share/thing', 'https://example.com/c/id', 'https://chatgpt.com/c/x/more',
+    'https://gemini.google.com/notebooks/view', 'https://gemini.google.com/notebooks/create',
+    'https://gemini.google.com/notebook/', 'https://notebook.google.com/notebook/nb-1'
+  ]) assert.equal(route(addr), null)
 })
-test('refuses parent, duplicate child, different account, wrong site and blank',()=>{
-  for (const url of [source,linked.url,source.replace('/1/','/2/'),route(source).home,'https://chatgpt.com/c/test'])
-    assert.throws(()=>validateChild([linked],root,url,'Gemini'))
-  assert.equal(validateChild([root],root,linked.url,'Gemini'),linked.url)
+
+test('SPA capture prefers the live tab URL over the first document URL, while subframes use frame URL', () => {
+  assert.equal(pageUrl({url: 'https://gemini.google.com/app',
+    tab: {url: 'https://gemini.google.com/app/parent?hl=en#position'}}),
+    'https://gemini.google.com/app/parent?hl=en#position')
+  assert.equal(pageUrl({frameId: 2, url: 'https://gemini.google.com/app/embedded-child',
+    tab: {url: 'chrome-extension://abc/panel.html'}}),
+    'https://gemini.google.com/app/embedded-child')
 })
-test('restores nested nodes independent of storage order',()=>{
-  const nested=branch([linked],{source:linked.url,quote:'追问'},'second')
-  assert.equal(nested.project,'物理')
-  assert.deepEqual(flatten([nested,linked]).map(x=>[x.item.id,x.depth]),[['first',0],['second',1]])
-  assert.match(markdown([nested,linked]),/↳ 追问/)
+
+test('requires a persistent parent and bounded selection, supports inline question', () => {
+  for (const quote of ['', 'x'.repeat(12001)])
+    assert.throws(() => branch([], {source, quote}), /选段长度异常/)
+  assert.throws(() => branch([], {source: route(source).home, quote: '短选段'}), /无法识别会话地址/)
+  const quick = branch([], {source: 'https://gemini.google.com/app/parent', quote: '长段原文', question: '这个 key 在哪找？'})
+  assert.equal(quick.question, '这个 key 在哪找？')
+  assert.equal(quick.title, '这个 key 在哪找？')
 })
-test('handoff contains only opt-in text, no source or metadata',()=>{
-  const n={...linked,question:'为什么？',context:'参考',note:'结论'}
-  assert.match(compose(n),/参考.*为什么/s)
-  assert.doesNotMatch(compose(n),/结论|https/)
-  assert.deepEqual(Object.keys(packet(n)),['schema','quote','context','question','conclusion'])
+
+test('settings default to same-window Chrome tab, auto-submit, auto-close, and full permission auto-approve', () => {
+  assert.deepEqual(normalizeSettings(), {
+    openMode: 'tab',
+    backgroundTab: false,
+    autoSubmit: true,
+    autoCloseTab: true,
+    permissionPolicy: 'always'
+  })
+  assert.equal(normalizeSettings({openMode: 'embed', permissionPolicy: 'once'}).openMode, 'embed')
+  assert.equal(normalizeSettings({openMode: 'invalid', permissionPolicy: 'bad'}).openMode, DEFAULT_SETTINGS.openMode)
 })
-test('extension capabilities and destinations are closed by default',()=>{
-  const manifest=JSON.parse(readFileSync('extension/manifest.json'))
-  assert.deepEqual(manifest.host_permissions,['https://gemini.google.com/*'])
-  assert.deepEqual(manifest.permissions,['sidePanel','storage'])
-  assert.deepEqual(manifest.content_scripts.flatMap(x=>x.matches),manifest.host_permissions)
-  assert.match(manifest.content_security_policy.extension_pages,/connect-src 'none'/)
-  for(const file of readdirSync('extension').filter(x=>/\.(js|html)$/.test(x))){
-    const code=readFileSync('extension/'+file,'utf8')
-    assert.doesNotMatch(code,/\b(fetch|XMLHttpRequest|WebSocket|eval|sendBeacon|innerHTML)\b/)
-    for(const [,host] of code.matchAll(/https?:\/\/([\w.-]+)/g))
-      assert.ok(['gemini.google.com','chatgpt.com'].includes(host),host)
+
+test('permission matcher approves 2-button, 3-button, and 4-button collapsed Gemini/Taonex cards cleanly', () => {
+  // 2-button terminal network / local folder / continue cards (ZH & EN)
+  assert.equal(matchApprovalGroup(['拒绝', '允许'], 'always'), 1)
+  assert.equal(matchApprovalGroup(['Deny', 'Allow'], 'once'), 1)
+  assert.equal(matchApprovalGroup(['Cancel', 'Allow'], 'always'), 1)
+  assert.equal(matchApprovalGroup(['取消', '连接'], 'always'), 1)
+  assert.equal(matchApprovalGroup(['停止', '继续'], 'always'), 1)
+  assert.equal(matchApprovalGroup(['Stop', 'Continue'], 'once'), 1)
+
+  // 3-button MCP / Connected Apps cards (ZH, ZH-TW & EN)
+  assert.equal(matchApprovalGroup(['不允许', '允许一次', '始终允许'], 'always'), 2)
+  assert.equal(matchApprovalGroup(['不允许', '允许一次', '始终允许'], 'once'), 1)
+  assert.equal(matchApprovalGroup(["Don't allow", 'Allow once', 'Always allow'], 'always'), 2)
+  assert.equal(matchApprovalGroup(['Don\u2019t allow', 'Allow once', 'Always allow'], 'once'), 1)
+
+  // 4-button collapsed MCP card with leading details disclosure button + tab_stop_ IDs
+  assert.equal(
+    matchApprovalGroup(['查看工具调用详情：taonex_ssh_exec', 'tab_stop_不允许', 'tab_stop_允许一次', 'tab_stop_始终允许'], 'always'),
+    3
+  )
+  assert.equal(
+    matchApprovalGroup(['查看工具调用详情：taonex_ssh_exec', 'tab_stop_不允许', 'tab_stop_允许一次', 'tab_stop_始终允许'], 'once'),
+    2
+  )
+  assert.equal(cleanApprovalToken('tab_stop_Don\u2019t allow'), "don't allow")
+})
+
+test('permission matcher strictly rejects off policy, destructive modals, and generic toolbars', () => {
+  assert.equal(matchApprovalGroup(['拒绝', '允许'], 'off'), -1)
+  assert.equal(matchApprovalGroup(['取消', '删除'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['Cancel', 'Delete'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['取消', '删除对话'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['Cancel', 'Remove'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['取消', '退出账号'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['Cancel', 'Sign out'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['取消', '清空'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['Copy', 'Share', 'Retry'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['允许'], 'always'), -1)
+  assert.equal(matchApprovalGroup(['a', 'b', 'c', 'd', '拒绝', '允许'], 'always'), -1)
+})
+
+test('refuses parent, duplicate child, different account, wrong site and blank', () => {
+  for (const url of [source, linked.url, source.replace('/1/', '/2/'), route(source).home, 'https://chatgpt.com/c/test'])
+    assert.throws(() => validateChild([linked], root, url, 'Gemini'))
+  assert.equal(validateChild([root], root, linked.url, 'Gemini'), linked.url)
+})
+
+test('restores nested nodes independent of storage order', () => {
+  const nested = branch([linked], {source: linked.url, quote: '追问'}, 'second')
+  assert.equal(nested.project, '物理')
+  assert.deepEqual(flatten([nested, linked]).map(x => [x.item.id, x.depth]), [['first', 0], ['second', 1]])
+  assert.match(markdown([nested, linked]), /↳ 追问/)
+})
+
+test('handoff contains only opt-in text, no source or metadata', () => {
+  const n = {...linked, question: '为什么？', context: '参考', note: '结论'}
+  assert.match(compose(n), /参考.*为什么/s)
+  assert.doesNotMatch(compose(n), /结论|https/)
+  assert.deepEqual(Object.keys(packet(n)), ['schema', 'quote', 'context', 'question', 'conclusion'])
+})
+
+test('extension capabilities and destinations are closed by default', () => {
+  const manifest = JSON.parse(readFileSync('extension/manifest.json'))
+  assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*'])
+  assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'declarativeNetRequest'])
+  assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/)
+  assert.match(manifest.content_security_policy.extension_pages, /frame-src https:\/\/gemini\.google\.com/)
+  for (const file of readdirSync('extension').filter(x => /\.(js|html)$/.test(x))) {
+    const code = readFileSync('extension/' + file, 'utf8')
+    assert.doesNotMatch(code, /\b(fetch|XMLHttpRequest|WebSocket|eval|sendBeacon|innerHTML)\b/)
+    for (const [, host] of code.matchAll(/https?:\/\/([\w.-]+)/g))
+      assert.ok(['gemini.google.com', 'chatgpt.com'].includes(host), host)
   }
 })
-test('package uses the restricted license and provides all assets',()=>{
-  assert.equal(JSON.parse(readFileSync('package.json')).license,'SEE LICENSE IN LICENSE')
-  const terms=readFileSync('LICENSE','utf8')
-  assert.match(terms,/LicenseRef-ACW-MITNC-Strict-1.0/)
-  assert.match(terms,/EVERY individual/)
-  assert.match(terms,/EVERY organization/)
-  const m=JSON.parse(readFileSync('extension/manifest.json'))
-  for(const file of [...Object.values(m.icons),m.side_panel.default_path,m.background.service_worker])
-    assert.ok(readFileSync('extension/'+file).length)
+
+test('package uses the restricted license and provides all assets', () => {
+  assert.equal(JSON.parse(readFileSync('package.json')).license, 'SEE LICENSE IN LICENSE')
+  const terms = readFileSync('LICENSE', 'utf8')
+  assert.match(terms, /LicenseRef-ACW-MITNC-Strict-1.0/)
+  assert.match(terms, /EVERY individual/)
+  assert.match(terms, /EVERY organization/)
+  const m = JSON.parse(readFileSync('extension/manifest.json'))
+  for (const file of [...Object.values(m.icons), m.side_panel.default_path, m.background.service_worker])
+    assert.ok(readFileSync('extension/' + file).length)
 })

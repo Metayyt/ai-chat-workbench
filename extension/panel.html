@@ -6,34 +6,56 @@
 <link rel="stylesheet" href="panel.css">
 <header>
   <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#123e35"/><path d="M11 24V10m0 10Q23 20 23 11" stroke="#d8f786" stroke-width="2" fill="none"/><g fill="#d8f786"><circle cx="11" cy="9" r="3"/><circle cx="11" cy="25" r="3"/><circle cx="23" cy="10" r="3"/></g></svg>
-  <strong>AI Chat Workbench</strong><small>本地存储</small>
+  <div>
+    <strong>AI Chat Workbench</strong>
+    <div id="statusBadges"><span class="pill" id="modeBadge">Chrome 分页</span><span class="pill ok" id="permBadge">⚡ 全权限自动放行</span></div>
+  </div>
+  <small id="approveStat">已放行 0 次</small>
 </header>
-<nav><button id="treeTab" aria-pressed="true">对话树</button><button id="libTab" aria-pressed="false">资料与提示词</button></nav>
+<nav>
+  <button id="treeTab" aria-pressed="true">对话树</button>
+  <button id="libTab" aria-pressed="false">资料与提示词</button>
+  <button id="setTab" aria-pressed="false">自动化与权限</button>
+</nav>
+<section id="embedBox" hidden>
+  <div class="embedBar">
+    <strong id="embedTitle">侧栏分支会话</strong>
+    <button id="popOutTab" title="切换到 Chrome 分页打开">转到分页 ↗</button>
+    <button id="closeEmbed" title="收起侧栏内嵌会话">收起 ✕</button>
+  </div>
+  <iframe id="embedFrame" title="Gemini 分支会话" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+</section>
 <main>
 <section id="tree">
 <div class="row"><input id="search" type="search" aria-label="搜索" placeholder="搜索分支、项目、选段或结论"><button id="new" title="手动添加分支">＋ 新建</button></div>
 <div id="list"></div>
 <div id="empty">
   <svg viewBox="0 0 200 110" width="180" aria-hidden="true"><g stroke="#699b80" stroke-width="1.6" fill="none"><path d="M38 55H94Q108 55 108 42V33Q108 20 123 20H162M86 55H162M74 55Q88 55 88 70V78Q88 91 103 91H136"/><circle cx="38" cy="55" r="10" fill="#163f35"/><circle cx="86" cy="55" r="5" fill="white"/><circle cx="162" cy="55" r="6" fill="white"/><circle cx="136" cy="91" r="6" fill="white"/><circle cx="162" cy="20" r="13" fill="#d6f580"/></g></svg>
-  <h2>从一句话开始</h2><p>在 Gemini 回答中选中文字，点击「侧边追问」。分支会保存在这里。</p>
+  <h2>从一句话开始</h2><p>在 Gemini 回答中选中文字，可直接回车在 Chrome 分页自动分支回答并回收结论。</p>
   <a href="https://gemini.google.com/app" target="_blank" rel="noreferrer">打开 Gemini ↗</a>
 </div>
 <section id="detail" hidden>
-<div class="row"><span class="tag" id="site"></span><span id="saved"></span><button id="parent">原会话 ↗</button></div>
+<div class="row"><span class="tag" id="site"></span><span id="saved"></span><button id="parent">切回原会话</button></div>
 <input id="title" maxlength="100" aria-label="分支标题">
 <blockquote id="quote"></blockquote>
 <label>追问<textarea id="question" maxlength="8000" placeholder="想从哪个角度继续？"></textarea></label>
 <details id="materials"><summary id="materialsTitle">补充资料</summary><textarea id="context" maxlength="48000" aria-label="补充资料" placeholder="粘贴资料，或从资料库添加"></textarea></details>
 <div id="launch">
-<button class="primary" id="native">创建 Gemini 原生分支 ↗</button>
+<button class="primary" id="native">在 Chrome 分页创建分支并回答 ↗</button>
 <div class="row"><button id="fresh">Gemini 新会话</button><button id="handoff">复制到 ChatGPT ↗</button></div>
-<p id="tip">原生分支继承历史。新会话只带选段、资料和问题。请在独立侧窗检查后手动发送。</p>
+<p id="tip">直接在当前 Chrome 窗口开分页（或侧栏分屏），自动填入发送、自动放行权限并在回答后回收结论。</p>
 <details><summary>手动关联已有子会话</summary><div class="row"><input type="url" id="url" placeholder="粘贴独立会话链接" aria-label="子会话链接"><button id="link">关联</button></div></details>
 </div>
-<button class="primary" id="resume">恢复分支 ↗</button>
+<div id="resumeBar" hidden>
+  <button class="primary" id="resume">恢复分支 ↗</button>
+  <div class="row" id="liveTabActions" hidden>
+    <button id="pullClose">采纳回答并关闭分页</button>
+    <button id="justClose">仅关闭分支分页</button>
+  </div>
+</div>
 <hr>
-<label>分支结论<textarea id="note" maxlength="24000" placeholder="粘贴或整理研究结论…"></textarea></label>
-<div class="row"><button id="merge">复制结论并打开原会话</button><button id="star">收藏选段</button></div>
+<label>分支结论（自动同步或手写整理）<textarea id="note" maxlength="24000" placeholder="分支回答完成后会自动同步到这里，也可手动编辑…"></textarea></label>
+<div class="row"><button id="merge">复制结论并切回原会话</button><button id="star">收藏选段</button></div>
 <label>所属项目<input id="project" maxlength="60" placeholder="未分类" list="projects"></label>
 <datalist id="projects"></datalist>
 <div class="row wrap"><button id="copy">复制追问</button><button id="packet">导出 JSON</button><button class="danger" id="delete">删除分支</button></div>
@@ -42,11 +64,37 @@
 </section>
 <section id="lib" hidden>
 <h2>资料与提示词</h2>
-<p>从网页或论文粘贴摘录，也可导入纯文本。点击「加入」后检查内容，再自行发送。</p>
+<p>从网页或论文粘贴摘录，也可导入纯文本。点击「加入」后可直接发起分支回答。</p>
 <textarea id="clip" maxlength="24000" placeholder="输入选段、出处或提示词…" aria-label="新资料"></textarea>
 <div class="row wrap"><button id="add">保存资料</button><button id="prompt">存为提示词</button><button id="import">导入文件</button></div>
 <input id="file" type="file" accept=".txt,.md" hidden>
 <div id="library"></div>
+</section>
+<section id="settingsPane" hidden>
+  <h2>自动化与全权限设置</h2>
+  <p>告别独立弹窗和重复手动点允许。以下配置对主会话和所有分支分页实时生效。</p>
+  <article class="prefCard">
+    <label for="openMode">分支打开位置
+      <select id="openMode">
+        <option value="tab">当前 Chrome 窗口新建分页（推荐）</option>
+        <option value="embed">当前右侧栏内嵌分屏（同屏对照）</option>
+        <option value="popup">独立浮动侧窗（旧版兼容）</option>
+      </select>
+    </label>
+    <label class="checkRow"><input type="checkbox" id="backgroundTab"><span>后台静默运行新分页（不打断当前正在阅读的主会话标签页）</span></label>
+    <label class="checkRow"><input type="checkbox" id="autoSubmit"><span>创建分支后自动填入追问并自动发送回答</span></label>
+    <label class="checkRow"><input type="checkbox" id="autoCloseTab"><span>回答生成完毕后，自动提取结论回工作台并关闭临时分支分页</span></label>
+  </article>
+  <article class="prefCard">
+    <label for="permissionPolicy">Gemini / Taonex 工具权限弹窗自动放行
+      <select id="permissionPolicy">
+        <option value="always">默认允许全部权限（自动点「始终允许 / 允许 / 继续」）</option>
+        <option value="once">单次自动放行（自动点「允许一次 / 允许 / 继续」）</option>
+        <option value="off">关闭自动放行（每次手动点击）</option>
+      </select>
+    </label>
+    <p>自动识别终端联网命令、本地目录访问、Taonex / MCP 工具三按钮授权卡与长任务继续确认卡。严格排除删除对话、清空数据与退出账号等危险弹窗。</p>
+  </article>
 </section>
 </main>
 <dialog id="manual">

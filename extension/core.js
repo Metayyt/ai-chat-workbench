@@ -1,3 +1,86 @@
+export const DEFAULT_SETTINGS = Object.freeze({
+  openMode: 'tab',
+  backgroundTab: false,
+  autoSubmit: true,
+  autoCloseTab: true,
+  permissionPolicy: 'always'
+})
+
+export function normalizeSettings(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  return {
+    openMode: ['tab', 'embed', 'popup'].includes(src.openMode) ? src.openMode : DEFAULT_SETTINGS.openMode,
+    backgroundTab: typeof src.backgroundTab === 'boolean' ? src.backgroundTab : DEFAULT_SETTINGS.backgroundTab,
+    autoSubmit: typeof src.autoSubmit === 'boolean' ? src.autoSubmit : DEFAULT_SETTINGS.autoSubmit,
+    autoCloseTab: typeof src.autoCloseTab === 'boolean' ? src.autoCloseTab : DEFAULT_SETTINGS.autoCloseTab,
+    permissionPolicy: ['always', 'once', 'off'].includes(src.permissionPolicy)
+      ? src.permissionPolicy
+      : DEFAULT_SETTINGS.permissionPolicy
+  }
+}
+
+const FORBIDDEN_TOKENS = new Set([
+  'delete', 'delete chat', 'remove', 'sign out', 'log out', 'disconnect', 'reset', 'clear',
+  'unsubscribe', 'trash', '删除', '删除对话', '删除聊天', '彻底删除', '移除', '退出', '退出账号',
+  '断开', '断开连接', '清空', '重置', '刪除', '刪除對話', '登出'
+])
+const MCP_DENY = new Set(['不允许', '不允許', "don't allow", 'do not allow'])
+const MCP_ONCE = new Set(['允许一次', '允許一次', 'allow once'])
+const MCP_ALWAYS = new Set(['始终允许', '总是允许', '一直允许', '始終允許', '一律允許', 'always allow'])
+const PAIR_DENY = new Set([
+  '拒绝', '拒絕', '不允许', '不允許', '取消', 'deny', "don't allow", 'do not allow', 'cancel', 'reject', 'decline'
+])
+const PAIR_ALLOW = new Set([
+  '允许', '允許', '允许一次', '允許一次', '允许访问', '允許存取', '连接', '連線', '批准', '运行',
+  'allow', 'allow once', 'allow access', 'connect', 'approve', 'run', 'run command'
+])
+const TASK_STOP = new Set(['停止', 'stop'])
+const TASK_CONTINUE = new Set(['继续', '繼續', 'continue'])
+
+export function cleanApprovalToken(raw) {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(/^tab_stop_/i, '')
+    .replace(/[\u2018\u2019`]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+// Match only mutually-paired inline confirmation button groups (2..5 buttons).
+// Never matches destructive dialogs (Delete / Sign out / Clear) or generic toolbars.
+export function matchApprovalGroup(rawLabels, policy = 'always') {
+  if (policy === 'off' || !Array.isArray(rawLabels) || rawLabels.length < 2 || rawLabels.length > 5) {
+    return -1
+  }
+  const tokens = rawLabels.map(cleanApprovalToken)
+  for (const t of tokens) {
+    if (!t) continue
+    if (FORBIDDEN_TOKENS.has(t)) return -1
+    if (/^(delete|remove|sign out|log out)\b/.test(t) || /^(删除|刪除|退出|清空|重置)/.test(t)) return -1
+  }
+
+  const mcpDeny = tokens.filter(t => MCP_DENY.has(t)).length
+  const mcpOnceIdx = tokens.findIndex(t => MCP_ONCE.has(t))
+  const mcpAlwaysIdx = tokens.findIndex(t => MCP_ALWAYS.has(t))
+  if (mcpDeny === 1 && mcpOnceIdx >= 0 && mcpAlwaysIdx >= 0 && tokens.length <= 4) {
+    return policy === 'always' ? mcpAlwaysIdx : mcpOnceIdx
+  }
+
+  const stopCount = tokens.filter(t => TASK_STOP.has(t)).length
+  const contIdx = tokens.findIndex(t => TASK_CONTINUE.has(t))
+  if (stopCount === 1 && contIdx >= 0 && tokens.filter(t => TASK_CONTINUE.has(t)).length === 1 && tokens.length <= 3) {
+    return contIdx
+  }
+
+  const denyCount = tokens.filter(t => PAIR_DENY.has(t)).length
+  const allowIndices = tokens.map((t, i) => PAIR_ALLOW.has(t) ? i : -1).filter(i => i >= 0)
+  if (denyCount === 1 && allowIndices.length === 1 && tokens.length <= 3) {
+    return allowIndices[0]
+  }
+  return -1
+}
+
 // Persist only canonical, restorable chat addresses. Never store query parameters.
 export function route(raw) {
   let url
@@ -5,6 +88,16 @@ export function route(raw) {
   if (url.username || url.password) return null
   const gem = url.origin === 'https://gemini.google.com'
   if (!gem && url.origin !== 'https://chatgpt.com') return null
+  if (gem) {
+    // Notebook chats open from /notebook/{id}, then continue as /app/{chatId}.
+    const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)\/?$/)
+    if (notebook) {
+      const prefix = notebook[1] || ''
+      const id = notebook[2]
+      return { home: url.origin + prefix + '/app', id, site: 'Gemini',
+        url: url.origin + prefix + '/notebook/' + id }
+    }
+  }
   const match = url.pathname.match(gem
     ? /^(\/u\/\d+)?\/app(?:\/([\w-]+))?\/?$/
     : /^()(?:\/c\/([\w-]+))?\/?$/)
@@ -13,6 +106,13 @@ export function route(raw) {
   const id = match[2]
   return { home, id, site: gem ? 'Gemini' : 'ChatGPT',
     url: id ? home + (gem ? '/' : 'c/') + id : home }
+}
+
+// MV3 sender.url stays on the document's first URL after Gemini SPA navigations.
+// For embedded subframes (frameId > 0), sender.url is the iframe's own Gemini URL.
+export function pageUrl(sender) {
+  if (sender?.frameId > 0) return sender?.url || sender?.tab?.url || ''
+  return sender?.tab?.url || sender?.url || ''
 }
 
 export function validateChild(nodes, node, address, site) {
@@ -31,12 +131,16 @@ export function validateChild(nodes, node, address, site) {
 export function branch(nodes, capture, id = crypto.randomUUID()) {
   const src = route(capture.source)
   const quote = capture.quote?.trim()
-  if (!src?.id || !quote || quote.length > 12000) throw Error('请在已保存的对话中选择 1–12000 个字符')
+  if (!src?.id) throw Error('无法识别会话地址')
+  if (!quote || quote.length > 12000) throw Error('选段长度异常')
+  const question = typeof capture.question === 'string' ? capture.question.trim().slice(0, 8000) : ''
+  const titleBase = (question || quote).replace(/\s+/g, ' ').slice(0, 40)
   const parent = nodes.find(n => n.url === src.url)
   return { id, parent: parent?.id || null, source: src.url, url: '', quote,
-    title: quote.replace(/\s+/g,' ').slice(0,40), project: parent?.project || '',
+    title: titleBase, project: parent?.project || '',
     role: capture.role === 'user' ? 'user' : 'answer',
-    anchor: capture.anchor || '', question: '', note: '', context: '', created: Date.now() }
+    anchor: capture.anchor || '', question, note: '', context: '',
+    status: 'draft', created: Date.now() }
 }
 
 export function flatten(nodes) {
@@ -46,9 +150,9 @@ export function flatten(nodes) {
     if (seen.has(item.id)) return
     seen.add(item.id)
     rows.push({item, depth})
-    nodes.filter(n => n.parent === item.id).forEach(n => visit(n, depth+1))
+    nodes.filter(n => n.parent === item.id).forEach(n => visit(n, depth + 1))
   }
-  nodes.filter(n => !nodes.some(p => p.id === n.parent)).forEach(n => visit(n,0))
+  nodes.filter(n => !nodes.some(p => p.id === n.parent)).forEach(n => visit(n, 0))
   return rows
 }
 
@@ -63,8 +167,8 @@ export function merge(n) {
 
 export function markdown(nodes) {
   const block = s => s.split('\n').map(line => '    ' + line).join('\n')
-  return '# AI Chat Workbench\n\n' + flatten(nodes).map(({item:n,depth}) =>
-    ['## ' + (depth ? '↳ '.repeat(depth) : '') + n.title.replace(/[<>\[\]]/g,''),
+  return '# AI Chat Workbench\n\n' + flatten(nodes).map(({item: n, depth}) =>
+    ['## ' + (depth ? '↳ '.repeat(depth) : '') + n.title.replace(/[<>\[\]]/g, ''),
      '项目 ' + block(n.project || '未分类'), '来源 ' + n.source, n.url && '分支 ' + n.url,
      block(compose(n)), n.note && '### 结论\n\n' + block(n.note)].filter(Boolean).join('\n\n')
   ).join('\n\n---\n\n') + '\n'
@@ -72,5 +176,5 @@ export function markdown(nodes) {
 
 // Opt-in offline handoff. No transport, URLs, or account metadata.
 export function packet(n) {
-  return {schema:'workbench.context.v1', quote:n.quote, context:n.context, question:n.question, conclusion:n.note}
+  return {schema: 'workbench.context.v1', quote: n.quote, context: n.context, question: n.question, conclusion: n.note}
 }

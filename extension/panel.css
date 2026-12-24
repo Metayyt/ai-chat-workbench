@@ -1,28 +1,38 @@
 :root{font:14px/1.6 system-ui,sans-serif;color:#19352d;background:#f7f8f5;--green:#123e35;--line:#dbe3db;--muted:#576c64}
 *{box-sizing:border-box}
 body{margin:0}
-header,nav,.row{display:flex;align-items:center;gap:8px}
-header{padding:18px 16px 12px;background:white}
-strong{font-size:16px;letter-spacing:-.5px}
-small{margin-left:auto;color:var(--muted);font-size:11px}
+header,nav,.row,.embedBar{display:flex;align-items:center;gap:8px}
+header{padding:14px 16px 10px;background:white}
+strong{font-size:15.5px;letter-spacing:-.4px;display:block;line-height:1.25}
+#statusBadges{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+.pill{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:#edf2ec;color:#355246;cursor:pointer}
+.pill.ok{background:#e6f5d0;color:#275215}
+.pill.off{background:#f2ece9;color:#7d4a3c}
+small{margin-left:auto;color:var(--muted);font-size:11px;white-space:nowrap}
 small:before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:#5d9841;margin-right:5px}
-nav{background:white;border-bottom:1px solid var(--line);padding:0 16px;gap:20px}
-nav button{padding:10px 0;border:none;border-bottom:3px solid transparent;border-radius:0;color:var(--muted)}
+nav{background:white;border-bottom:1px solid var(--line);padding:0 16px;gap:16px}
+nav button{padding:9px 0;border:none;border-bottom:3px solid transparent;border-radius:0;color:var(--muted);background:transparent}
 nav [aria-pressed=true]{border-color:var(--green);font-weight:700;color:var(--green)}
-main{max-width:620px;margin:auto;padding:16px}
-button,input,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:10px;background:white;padding:9px 11px;min-width:0}
+#embedBox{background:white;border-bottom:1px solid var(--line);display:flex;flex-direction:column;height:54vh;min-height:320px;resize:vertical;overflow:hidden}
+.embedBar{padding:7px 12px;background:#eef4ee;border-bottom:1px solid var(--line)}
+.embedBar strong{font-size:12.5px;margin-right:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.embedBar button{padding:5px 9px;font-size:12px}
+#embedFrame{border:0;width:100%;flex:1;background:white}
+main{max-width:620px;margin:auto;padding:14px 16px}
+button,input,textarea,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:10px;background:white;padding:9px 11px;min-width:0}
 button{cursor:pointer;font-size:13px;line-height:1.45;font-weight:550}
 button:hover,a:hover{background:#e5f1e7}
 button:disabled{opacity:.5;cursor:default}
-input,textarea{display:block;width:100%;font-size:14px}
-textarea{resize:vertical;min-height:86px}
+input,textarea,select{display:block;width:100%;font-size:14px}
+input[type=checkbox]{display:inline-block;width:16px;height:16px;padding:0;margin:2px 0 0;flex:none;accent-color:var(--green)}
+textarea{resize:vertical;min-height:84px}
 :focus-visible{outline:2px solid #42806b;outline-offset:1px}
 .row>*{flex:1}
 .row input{flex:1 1 50%}
 .row #new,.row #link,.row #parent,.row .tag,.row #star{flex:none}
 .wrap{flex-wrap:wrap}
 .wrap button{white-space:nowrap}
-#list{max-height:26vh;overflow:auto;margin:12px 0;scrollbar-width:thin}
+#list{max-height:25vh;overflow:auto;margin:12px 0;scrollbar-width:thin}
 #list button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:9px 10px;border:0;background:transparent}
 #list button:hover{background:#edf1eb}
 #list button[aria-current=true]{background:#dfece1;color:#123e35}
@@ -32,29 +42,32 @@ textarea{resize:vertical;min-height:86px}
 #list small:before{display:none}
 #detail,article,dialog{background:white;border:1px solid var(--line);border-radius:16px;padding:14px;color:inherit}
 #detail{box-shadow:0 2px 4px #11372404}
+.prefCard{margin:12px 0}
+.checkRow{display:flex;align-items:flex-start;gap:9px;font-weight:500;margin:11px 0;cursor:pointer}
+.checkRow span{margin-top:0;font-size:13px;line-height:1.45}
 .tag{padding:3px 9px;background:#eaf4d7;color:#365b23;border-radius:7px;font-weight:600;font-size:12px}
 #saved,summary,p{font-size:12px;color:var(--muted)}
 #saved{text-align:right}
-h2{font-size:20px;margin:4px 0}
-#title{font-weight:650;font-size:18px;border-color:transparent;padding:6px 0;margin-top:6px}
+h2{font-size:18px;margin:4px 0}
+#title{font-weight:650;font-size:17px;border-color:transparent;padding:6px 0;margin-top:6px}
 #title:hover{border-color:var(--line)}
 blockquote{border-left:3px solid #88aa6c;background:#f5f8f2;margin:5px 0 14px;padding:9px 12px;color:#466053;max-height:128px;overflow:auto;font-size:13px}
 blockquote,article p{white-space:pre-wrap;overflow-wrap:anywhere}
 label{display:block;font-size:13px;font-weight:600;margin:12px 0}
 label>*{font-weight:400;margin-top:5px}
 summary{cursor:pointer;padding:4px 0}
-.primary,a{background:var(--green);color:white;font-weight:600;padding:12px;border:0;border-radius:10px;text-decoration:none}
-.primary{margin:12px 0 8px;width:100%}
+.primary,a{background:var(--green);color:white;font-weight:600;padding:11px 12px;border:0;border-radius:10px;text-decoration:none}
+.primary{margin:10px 0 8px;width:100%}
 .primary:hover,a:hover{background:#22594a}
 .danger,#invalid{color:#a8322b}
 hr{border:0;border-top:1px solid var(--line);margin:16px 0}
-#empty{text-align:center;padding:45px 20px}
-#empty p{font-size:14px;margin:8px auto 26px;max-width:280px}
+#empty{text-align:center;padding:42px 20px}
+#empty p{font-size:14px;margin:8px auto 24px;max-width:290px}
 #export{width:100%;margin:16px 0}
 #clip{margin:12px 0;min-height:135px}
 article{margin:12px 0}
-article p{max-height:135px;overflow:auto;font-size:14px}
+article p{max-height:135px;overflow:auto;font-size:13px}
 dialog{width:min(90%,420px)}
 dialog::backdrop{background:#123e3544}
-#toast{position:fixed;bottom:14px;left:12px;right:12px;background:#123e35;color:white;padding:12px 16px;border-radius:12px;box-shadow:0 4px 12px #163e3533}
+#toast{position:fixed;bottom:14px;left:12px;right:12px;background:#123e35;color:white;padding:11px 15px;border-radius:12px;box-shadow:0 4px 12px #163e3533}
 [hidden]{display:none!important}

@@ -1,39 +1,242 @@
 (() => {
-  const answer = 'model-response, response-container, [data-test-id="model-response"]'
-  const question = 'user-query, [data-test-id="user-query"]'
-  const normalize = s => s.replace(/\s+/g,' ').trim()
+  const ANSWER_SEL = 'model-response, response-container, [data-test-id="model-response"]'
+  const QUESTION_SEL = 'user-query, [data-test-id="user-query"]'
+  const EXCLUDE_APPROVAL_ZONE = 'bard-sidenav, conversations-list, nav, header, rich-textarea, [role="navigation"], [role="menu"], [role="listbox"]'
+  const FORBIDDEN_TOKENS = new Set([
+    'delete', 'delete chat', 'remove', 'sign out', 'log out', 'disconnect', 'reset', 'clear',
+    'unsubscribe', 'trash', '删除', '删除对话', '删除聊天', '彻底删除', '移除', '退出', '退出账号',
+    '断开', '断开连接', '清空', '重置', '刪除', '刪除對話', '登出'
+  ])
+  const MCP_DENY = new Set(['不允许', '不允許', "don't allow", 'do not allow'])
+  const MCP_ONCE = new Set(['允许一次', '允許一次', 'allow once'])
+  const MCP_ALWAYS = new Set(['始终允许', '总是允许', '一直允许', '始終允許', '一律允許', 'always allow'])
+  const PAIR_DENY = new Set([
+    '拒绝', '拒絕', '不允许', '不允許', '取消', 'deny', "don't allow", 'do not allow', 'cancel', 'reject', 'decline'
+  ])
+  const PAIR_ALLOW = new Set([
+    '允许', '允許', '允许一次', '允許一次', '允许访问', '允許存取', '连接', '連線', '批准', '运行',
+    'allow', 'allow once', 'allow access', 'connect', 'approve', 'run', 'run command'
+  ])
+  const TASK_STOP = new Set(['停止', 'stop'])
+  const TASK_CONTINUE = new Set(['继续', '繼續', 'continue'])
+
+  const normalize = s => (s || '').replace(/\s+/g, ' ').trim()
   const body = turn => turn.querySelector('message-content, .markdown') || turn
-  const fingerprint = async turn => {
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const path = () => location.origin + location.pathname.replace(/\/$/, '')
+  const isChat = () => /^\/(u\/\d+\/)?app\/[\w-]+\/?$/.test(location.pathname)
+
+  let settings = {
+    openMode: 'tab',
+    backgroundTab: false,
+    autoSubmit: true,
+    autoCloseTab: true,
+    permissionPolicy: 'always'
+  }
+  let lastApprovalAt = 0
+  const clickedButtons = new WeakMap()
+  const pendingVerify = new WeakSet()
+
+  async function fingerprint(turn) {
     const data = new TextEncoder().encode(normalize(body(turn).innerText))
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data))).join('-')
   }
-  async function request(type, fields={}) {
-    const result = await chrome.runtime.sendMessage({type,...fields})
-    if (result.error) throw Error(result.error)
-    return result.value
+
+  async function request(type, fields = {}) {
+    const result = await chrome.runtime.sendMessage({type, href: location.href, ...fields})
+    if (result?.error) throw Error(result.error)
+    return result?.value
   }
+
+  function cleanToken(raw) {
+    if (typeof raw !== 'string') return ''
+    return raw
+      .replace(/^tab_stop_/i, '')
+      .replace(/[\u2018\u2019`]/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+  }
+
+  function matchApprovalGroup(rawLabels, policy = 'always') {
+    if (policy === 'off' || !Array.isArray(rawLabels) || rawLabels.length < 2 || rawLabels.length > 5) return -1
+    const tokens = rawLabels.map(cleanToken)
+    for (const t of tokens) {
+      if (!t) continue
+      if (FORBIDDEN_TOKENS.has(t)) return -1
+      if (/^(delete|remove|sign out|log out)\b/.test(t) || /^(删除|刪除|退出|清空|重置)/.test(t)) return -1
+    }
+    const mcpDeny = tokens.filter(t => MCP_DENY.has(t)).length
+    const mcpOnceIdx = tokens.findIndex(t => MCP_ONCE.has(t))
+    const mcpAlwaysIdx = tokens.findIndex(t => MCP_ALWAYS.has(t))
+    if (mcpDeny === 1 && mcpOnceIdx >= 0 && mcpAlwaysIdx >= 0 && tokens.length <= 4) {
+      return policy === 'always' ? mcpAlwaysIdx : mcpOnceIdx
+    }
+    const stopCount = tokens.filter(t => TASK_STOP.has(t)).length
+    const contIdx = tokens.findIndex(t => TASK_CONTINUE.has(t))
+    if (stopCount === 1 && contIdx >= 0 && tokens.filter(t => TASK_CONTINUE.has(t)).length === 1 && tokens.length <= 3) {
+      return contIdx
+    }
+    const denyCount = tokens.filter(t => PAIR_DENY.has(t)).length
+    const allowIndices = tokens.map((t, i) => PAIR_ALLOW.has(t) ? i : -1).filter(i => i >= 0)
+    if (denyCount === 1 && allowIndices.length === 1 && tokens.length <= 3) {
+      return allowIndices[0]
+    }
+    return -1
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false
+    const style = getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false
+    return el.getClientRects().length > 0
+  }
+
+  function isDisabled(btn) {
+    return Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true')
+  }
+
+  function buttonLabel(btn) {
+    const idAttr = btn.getAttribute('data-test-id') || btn.id || ''
+    if (/^tab_stop_/i.test(idAttr)) return idAttr.replace(/^tab_stop_/i, '').trim()
+    const txt = normalize(btn.innerText || btn.textContent || '')
+    if (txt) return txt
+    return normalize(btn.getAttribute('aria-label') || idAttr)
+  }
+
+  function collectApprovalCandidates() {
+    const scope = document.querySelector('main') || document.body
+    if (!scope) return []
+    const buttons = [...scope.querySelectorAll('button, [role="button"]')].filter(b =>
+      !b.closest(EXCLUDE_APPROVAL_ZONE) && isVisible(b) && !isDisabled(b)
+    )
+    const seenContainers = new Set()
+    const hits = []
+    for (const btn of buttons) {
+      let box = btn.parentElement
+      for (let depth = 0; depth < 3 && box && box !== scope; depth++, box = box.parentElement) {
+        if (seenContainers.has(box) || box.matches?.(EXCLUDE_APPROVAL_ZONE)) continue
+        const group = [...box.querySelectorAll('button, [role="button"]')].filter(b =>
+          !b.closest(EXCLUDE_APPROVAL_ZONE) && isVisible(b) && !isDisabled(b)
+        )
+        if (group.length < 2 || group.length > 5) continue
+        seenContainers.add(box)
+        const labels = group.map(buttonLabel)
+        const idx = matchApprovalGroup(labels, settings.permissionPolicy === 'off' ? 'once' : settings.permissionPolicy)
+        if (idx >= 0) {
+          hits.push({container: box, group, labels, idx, target: group[idx]})
+          break
+        }
+      }
+    }
+    return hits
+  }
+
+  function flashApprovalBadge(label) {
+    const badge = document.createElement('div')
+    badge.style.cssText = 'all:initial;position:fixed;right:14px;bottom:14px;z-index:2147483647;font:600 12px/1.5 system-ui;color:#f4fff8;background:#123d34;border-radius:10px;padding:7px 12px;box-shadow:0 4px 16px #092d2e33;pointer-events:none'
+    badge.textContent = '⚡ 已自动放行权限 · ' + label
+    document.documentElement.append(badge)
+    setTimeout(() => badge.remove(), 1800)
+  }
+
+  function scanAndApprove() {
+    if (settings.permissionPolicy === 'off') return
+    const now = Date.now()
+    for (const hit of collectApprovalCandidates()) {
+      const prev = clickedButtons.get(hit.target) || 0
+      if (now - prev < 3500 || pendingVerify.has(hit.target)) continue
+      pendingVerify.add(hit.target)
+      setTimeout(() => {
+        pendingVerify.delete(hit.target)
+        if (settings.permissionPolicy === 'off' || !isVisible(hit.target) || isDisabled(hit.target)) return
+        const currentGroup = [...hit.container.querySelectorAll('button, [role="button"]')].filter(b =>
+          !b.closest(EXCLUDE_APPROVAL_ZONE) && isVisible(b) && !isDisabled(b)
+        )
+        const currentLabels = currentGroup.map(buttonLabel)
+        const verifyIdx = matchApprovalGroup(currentLabels, settings.permissionPolicy)
+        if (verifyIdx < 0 || currentGroup[verifyIdx] !== hit.target) return
+        const stamp = Date.now()
+        if (stamp - (clickedButtons.get(hit.target) || 0) < 3500) return
+        clickedButtons.set(hit.target, stamp)
+        lastApprovalAt = stamp
+        const label = buttonLabel(hit.target) || '允许'
+        hit.target.click()
+        flashApprovalBadge(label)
+        request('approved', {label}).catch(() => {})
+      }, 140)
+    }
+  }
+
+  // Sync permission policy immediately and watch live changes from Side Panel.
+  request('getSettings').then(res => {
+    if (res?.settings) settings = {...settings, ...res.settings}
+    scanAndApprove()
+  }).catch(() => {})
+
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes.settings?.newValue) {
+        settings = {...settings, ...changes.settings.newValue}
+        scanAndApprove()
+      }
+    })
+  }
+
+  let approvalTimer = null
+  const approvalObserver = new MutationObserver(() => {
+    if (settings.permissionPolicy === 'off' || approvalTimer) return
+    approvalTimer = setTimeout(() => {
+      approvalTimer = null
+      scanAndApprove()
+    }, 110)
+  })
+  if (document.documentElement) {
+    approvalObserver.observe(document.documentElement, {childList: true, subtree: true, attributes: true})
+  }
+  setInterval(scanAndApprove, 900)
 
   function surface() {
     const host = document.createElement('div')
-    host.style.cssText='all:initial;position:fixed;z-index:2147483647;max-width:calc(100vw - 24px)'
-    const root = host.attachShadow({mode:'closed'})
+    host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;max-width:calc(100vw - 24px)'
+    const root = host.attachShadow({mode: 'closed'})
     const style = document.createElement('style')
-    style.textContent = 'div{font:14px/1.6 system-ui;color:#f4fff8;background:#123d34;border-radius:14px;box-shadow:0 6px 25px #092d2e32;padding:8px 12px}button{font:600 13px system-ui;color:#12352d;background:#d6f777;border:0;border-radius:9px;cursor:pointer;padding:8px 12px;margin:3px}button:hover{background:white}'
+    style.textContent = [
+      '.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font:13px/1.5 system-ui,sans-serif;color:#f4fff8;background:#123d34;border-radius:14px;box-shadow:0 8px 28px #092d2e3d;padding:8px 11px}',
+      'span{margin-right:2px}',
+      'input{font:13px/1.4 system-ui,sans-serif;color:#12352d;background:#f5faf4;border:1px solid #9ec4a9;border-radius:9px;padding:6px 10px;min-width:210px;flex:1;outline:none}',
+      'input:focus{border-color:#d6f777;box-shadow:0 0 0 2px #d6f77755}',
+      'button{font:600 12.5px/1.3 system-ui,sans-serif;color:#12352d;background:#d6f777;border:0;border-radius:9px;cursor:pointer;padding:7px 11px;white-space:nowrap}',
+      'button.alt{background:#215549;color:#ebfff3}',
+      'button:hover{background:white;color:#12352d}',
+      'button:disabled{opacity:.55;cursor:default}'
+    ].join('')
     const box = document.createElement('div')
-    root.append(style,box)
+    box.className = 'bar'
+    root.append(style, box)
     document.documentElement.append(host)
-    function show(text,actions={}) {
-      box.replaceChildren(document.createTextNode(text))
-      for (const [name,action] of Object.entries(actions)) {
+
+    function show(text, actions = {}, extra = null) {
+      box.replaceChildren()
+      if (text) {
+        const label = document.createElement('span')
+        label.textContent = text
+        box.append(label)
+      }
+      if (extra) box.append(extra)
+      for (const [name, spec] of Object.entries(actions)) {
+        const fn = typeof spec === 'function' ? spec : spec.run
+        const secondary = typeof spec === 'object' && spec.alt
         const button = document.createElement('button')
-        button.textContent=name
-        button.onmousedown=e=>e.preventDefault()
-        button.onclick=async e=>{
+        if (secondary) button.className = 'alt'
+        button.textContent = name
+        button.onmousedown = e => { if (!extra) e.preventDefault() }
+        button.onclick = async e => {
           if (!e.isTrusted) return
-          button.disabled=true
-          try { await action() } catch (error) {
-            show(error.message,{'关闭':()=>host.remove()})
-          } finally {button.disabled=false}
+          button.disabled = true
+          try { await fn() } catch (error) {
+            show(error.message, {'关闭': {run: () => host.remove(), alt: true}})
+          } finally { button.disabled = false }
         }
         box.append(button)
       }
@@ -41,115 +244,390 @@
     return {host, show}
   }
 
-  let bubble
+  function getAnswerTurns() {
+    return [...document.querySelectorAll(ANSWER_SEL)].filter(el => !el.querySelector(ANSWER_SEL))
+  }
+
+  function getLatestAnswerText() {
+    const turns = getAnswerTurns()
+    if (!turns.length) return ''
+    return normalize(body(turns[turns.length - 1]).innerText || '')
+  }
+
+  let bubble = null
+  let bubbleFocused = false
   function offer() {
     bubble?.remove()
+    bubbleFocused = false
     const sel = getSelection()
     if (!sel.rangeCount || sel.isCollapsed) return
     const range = sel.getRangeAt(0)
-    const turn = range.startContainer.parentElement?.closest(answer + ',' + question)
+    const turn = range.startContainer.parentElement?.closest(ANSWER_SEL + ',' + QUESTION_SEL)
     if (!turn || !turn.contains(range.endContainer) || turn.closest('[contenteditable=true]')) return
     const quote = sel.toString().trim()
     if (!quote) return
-    const role = turn.matches(question) ? 'user' : 'answer'
+    const role = turn.matches(QUESTION_SEL) ? 'user' : 'answer'
     const source = location.pathname
     const rect = range.getBoundingClientRect()
-    const {show,host} = surface()
+    const {show, host} = surface()
     bubble = host
-    host.style.left=Math.max(8,Math.min(innerWidth-166,rect.left))+'px'
-    host.style.top=(rect.bottom+64<innerHeight ? rect.bottom+6 : Math.max(8,rect.top-64))+'px'
+    host.style.left = Math.max(8, Math.min(innerWidth - 430, rect.left)) + 'px'
+    host.style.top = (rect.bottom + 72 < innerHeight ? rect.bottom + 8 : Math.max(8, rect.top - 72)) + 'px'
     const signature = fingerprint(turn)
-    show('',{'⑂  侧边追问':async()=>{
+
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.maxLength = 8000
+    input.placeholder = role === 'answer' ? '输入追问，回车直接在新分页分支回答…' : '输入补充追问（可选）…'
+    input.onfocus = () => { bubbleFocused = true }
+    input.onblur = () => { bubbleFocused = false }
+
+    const submitCapture = async launch => {
       const anchor = await signature
-      if (location.pathname!==source) throw Error('会话已变化，请重新选择')
-      await request('capture',{quote,role,anchor})
-      show('已保存 · 点击扩展图标可打开工作台')
-      setTimeout(()=>host.remove(),2200)
-    }})
+      if (location.pathname !== source) throw Error('会话已变化，请重新选择')
+      const question = input.value.trim()
+      await request('capture', {quote, role, anchor, question, launch})
+      show(launch ? '已创建分支并开始回答' : '已存入工作台侧栏')
+      setTimeout(() => host.remove(), 1600)
+    }
+
+    input.onkeydown = e => {
+      e.stopPropagation()
+      if (e.key === 'Escape') {
+        host.remove()
+      } else if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault()
+        submitCapture(true).catch(err => show(err.message, {'关闭': {run: () => host.remove(), alt: true}}))
+      }
+    }
+
+    show('', {
+      '⑂ 分支回答': () => submitCapture(true),
+      '仅存侧栏': {run: () => submitCapture(false), alt: true}
+    }, input)
   }
-  document.addEventListener('mouseup',e=>{
-    if (e.isTrusted && e.target!==bubble && e.button===0) setTimeout(offer,0)
+
+  document.addEventListener('mouseup', e => {
+    if (!e.isTrusted || e.button !== 0) return
+    if (bubble && e.composedPath().includes(bubble)) return
+    setTimeout(offer, 0)
   })
-  document.addEventListener('keyup',e=>{
-    if (e.key==='Escape') bubble?.remove()
+  document.addEventListener('keyup', e => {
+    if (bubble && e.composedPath().includes(bubble)) return
+    if (e.key === 'Escape') bubble?.remove()
     else if (e.shiftKey) offer()
   })
-  window.addEventListener('scroll',()=>bubble?.remove(),true)
+  window.addEventListener('scroll', () => {
+    if (!bubbleFocused) bubble?.remove()
+  }, true)
 
-  const pause = ms=>new Promise(resolve=>setTimeout(resolve,ms))
-  async function wait(read,timeout=15000) {
-    const end = Date.now()+timeout
-    while (Date.now()<end) {
+  async function wait(read, timeout = 15000) {
+    const end = Date.now() + timeout
+    while (Date.now() < end) {
       const result = await read()
       if (result) return result
-      await pause(250)
+      await pause(200)
     }
     throw Error('未确认原生分支，请勿在原会话中发送。')
   }
-  const path = ()=>location.origin+location.pathname.replace(/\/$/,'')
-  const isChat = ()=>/^\/(u\/\d+\/)?app\/[\w-]+\/?$/.test(location.pathname)
-  async function fork(job,show) {
-    show('正在副本中定位原回答，请勿输入…')
-    const turn = await wait(async()=>{
-      const turns = [...document.querySelectorAll(answer)].filter(el=>!el.querySelector(answer))
-      const matches=[]
+
+  function findEditor() {
+    return document.querySelector(
+      'rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"][role="textbox"], div.ql-editor[contenteditable="true"]'
+    )
+  }
+
+  function findSendButton() {
+    const selectors = [
+      'button.send-button',
+      'button[data-test-id="send-button"]',
+      'button[aria-label="Send message"]',
+      'button[aria-label="发送消息"]',
+      'button[aria-label="傳送訊息"]',
+      'button[aria-label*="Send message" i]',
+      'button[aria-label*="发送" i]'
+    ]
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel)
+      if (btn && !/stop|停止/i.test(btn.getAttribute('aria-label') || '') && isVisible(btn) && !isDisabled(btn)) {
+        return btn
+      }
+    }
+    return [...document.querySelectorAll('button')].find(btn => {
+      if (!isVisible(btn) || isDisabled(btn)) return false
+      const icon = btn.querySelector('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]')
+      const txt = normalize(btn.textContent)
+      return Boolean(icon || txt === 'Send' || txt === '发送')
+    }) || null
+  }
+
+  function isGenerating() {
+    const stopSelectors = [
+      'button.stop-button',
+      'button[data-test-id="stop-button"]',
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="停止"]'
+    ]
+    for (const sel of stopSelectors) {
+      const el = document.querySelector(sel)
+      if (el && isVisible(el)) return true
+    }
+    const stopIcon = document.querySelector('button mat-icon[fonticon="stop"], button mat-icon[data-mat-icon-name="stop"]')
+    if (stopIcon && isVisible(stopIcon.closest('button'))) return true
+    const turns = getAnswerTurns()
+    const latest = turns[turns.length - 1]
+    if (!latest) return false
+    if (latest.getAttribute('aria-busy') === 'true' || latest.querySelector('[aria-busy="true"]')) return true
+    const spinner = latest.querySelector('mat-progress-spinner, mat-spinner, [role="progressbar"]')
+    return Boolean(spinner && isVisible(spinner))
+  }
+
+  function writeDraftToEditor(editor, text) {
+    editor.focus()
+    try {
+      const sel = window.getSelection()
+      const range = document.createRange()
+      range.selectNodeContents(editor)
+      range.collapse(false)
+      sel?.removeAllRanges()
+      sel?.addRange(range)
+      document.execCommand('insertText', false, text)
+    } catch {}
+    if (!normalize(editor.innerText)) {
+      const lines = text.split('\n')
+      const nodes = lines.map(line => {
+        const p = document.createElement('p')
+        if (line) p.textContent = line
+        else p.append(document.createElement('br'))
+        return p
+      })
+      editor.replaceChildren(...nodes)
+      editor.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: text}))
+      editor.dispatchEvent(new Event('change', {bubbles: true}))
+    }
+    return Boolean(normalize(editor.innerText))
+  }
+
+  async function fork(job, show) {
+    show('正在定位原回答并创建 Chrome 分页分支…')
+    const turn = await wait(async () => {
+      const turns = getAnswerTurns()
+      const matches = []
       for (const el of turns) {
         if (normalize(body(el).innerText).includes(normalize(job.quote)) &&
-            await fingerprint(el)===job.anchor) matches.push(el)
+            await fingerprint(el) === job.anchor) matches.push(el)
       }
-      if (matches.length>1) throw Error('发现相同回答，无法安全定位。')
+      if (matches.length > 1) throw Error('发现相同回答，无法安全定位。')
       return matches[0]
     })
-    turn.scrollIntoView({block:'center'})
-    const more = await wait(()=>turn.querySelector('[data-test-id="more-menu-button"] button,button[data-test-id="more-menu-button"],button[aria-label="Show more options"]'),3500)
-    if (path()!==job.source || !more.isConnected) throw Error('原会话已变化。')
+    turn.scrollIntoView({block: 'center'})
+    const more = await wait(() => turn.querySelector(
+      '[data-test-id="more-menu-button"] button,button[data-test-id="more-menu-button"],button[aria-label="Show more options"],button[aria-label*="更多"]'
+    ), 3500)
+    if (path() !== job.source || !more.isConnected) throw Error('原会话已变化。')
     more.click()
-    const item = await wait(()=>{
-      const items = [...document.querySelectorAll('[data-test-id="branch-button"]')].filter(x=>x.getClientRects().length)
-      return items.length===1 && items[0]
-    },3500)
-    if (path()!==job.source) throw Error('原会话已变化。')
-    show('正在创建分支。若菜单仍打开，请点击「在新对话中创建分支」。')
+    const item = await wait(() => {
+      const items = [...document.querySelectorAll('[data-test-id="branch-button"]')].filter(x => x.getClientRects().length)
+      return items.length === 1 && items[0]
+    }, 3500)
+    if (path() !== job.source) throw Error('原会话已变化。')
+    show('正在创建原生分支…')
     const command = item.querySelector('button') || item
     command.click()
-    await wait(()=>isChat() && path()!==job.source && document.querySelector('branch-info'),25000)
-    if (!await request('bind',{url:location.href})) throw Error('无法关联，请在工作台手动关联新链接。')
+    await wait(() => isChat() && path() !== job.source && (document.querySelector('branch-info') || path() !== job.source), 25000)
+    if (!await request('bind', {url: location.href})) throw Error('无法关联，请在工作台手动关联新链接。')
+  }
+
+  async function autoSendAndHarvest(job, show, host) {
+    let keepOpen = !job.autoClose
+    const baseCount = getAnswerTurns().length
+    const baseLast = getLatestAnswerText()
+
+    const editor = await wait(() => {
+      const ed = findEditor()
+      return ed && !normalize(ed.innerText) ? ed : null
+    }, 8000).catch(() => null)
+
+    if (!editor || !writeDraftToEditor(editor, job.draft)) {
+      return false
+    }
+
+    const sendBtn = await wait(() => findSendButton(), 2500).catch(() => null)
+    if (sendBtn) {
+      sendBtn.click()
+    } else {
+      editor.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}))
+    }
+
+    const renderWaiting = text => {
+      const actions = {}
+      if (!keepOpen && !job.isEmbed) {
+        actions['保留此分页'] = {
+          run: () => {
+            keepOpen = true
+            renderWaiting('⚡ 正在等待回答（完成后将保留此分页）…')
+          },
+          alt: true
+        }
+      }
+      actions['立即采纳并关闭'] = {
+        run: async () => {
+          await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
+          host.remove()
+        }
+      }
+      actions['收起'] = {run: () => host.remove(), alt: true}
+      show(text, actions)
+    }
+
+    renderWaiting(
+      job.autoClose && !job.isEmbed
+        ? '⚡ 已自动发送 · 回答完成后将自动保存结论并关闭此分页…'
+        : '⚡ 已自动发送 · 正在同步回答到工作台…'
+    )
+
+    // In fresh-chat mode, bind the newly assigned /app/{id} URL automatically once Gemini navigates.
+    let bound = job.mode !== 'fresh'
+    const bindIfReady = async () => {
+      if (!bound && isChat() && path() !== job.source) {
+        const ok = await request('bind', {url: location.href}).catch(() => false)
+        if (ok) bound = true
+      }
+    }
+
+    const deadline = Date.now() + 300000
+    let sawProgress = false
+    let lastText = baseLast
+    let stableSince = 0
+
+    while (Date.now() < deadline) {
+      await pause(300)
+      await bindIfReady()
+      scanAndApprove()
+
+      const turns = getAnswerTurns()
+      const currentText = turns.length ? normalize(body(turns[turns.length - 1]).innerText || '') : ''
+      const busy = isGenerating()
+      const pendingCards = collectApprovalCandidates().length > 0 || (Date.now() - lastApprovalAt < 3500)
+
+      if (turns.length > baseCount || busy || (currentText && currentText !== baseLast)) {
+        sawProgress = true
+      }
+      if (!sawProgress) continue
+
+      if (currentText !== lastText) {
+        lastText = currentText
+        stableSince = Date.now()
+        continue
+      }
+
+      if (busy || pendingCards || !currentText || (turns.length === baseCount && currentText === baseLast)) {
+        stableSince = Date.now()
+        continue
+      }
+
+      if (!stableSince) stableSince = Date.now()
+      if (Date.now() - stableSince >= 1600) {
+        await bindIfReady()
+        await request('complete', {
+          id: job.id,
+          url: location.href,
+          answer: currentText,
+          closeTab: !keepOpen && !job.isEmbed
+        })
+        if (keepOpen || job.isEmbed) {
+          show('✓ 回答已自动保存到工作台结论。', {
+            ...(!job.isEmbed ? {'关闭此分页': () => request('cancel', {closeTab: true})} : {}),
+            '收起': {run: () => host.remove(), alt: true}
+          })
+        }
+        return true
+      }
+    }
+    show('等待回答超时，可继续查看或手动采纳结论。', {
+      '采纳并关闭分页': () => request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed}),
+      '收起': {run: () => host.remove(), alt: true}
+    })
+    return true
   }
 
   async function run(job) {
-    const {host,show}=surface()
-    host.style.cssText+=';top:10px;left:12px;right:12px;'
-    const close=()=>{host.remove();request('cancel').catch(()=>{})}
-    const native=job.mode==='native'
-    if (native) {
-      try { await fork(job,show) }
-      catch (e) {
-        show(e.message,{'改用空白会话':()=>request('fallback'),'关闭侧窗':()=>window.close()})
+    if (job.settings) settings = {...settings, ...job.settings}
+    const {host, show} = surface()
+    host.style.cssText += ';top:10px;left:12px;right:12px;'
+    const close = () => { host.remove(); request('cancel').catch(() => {}) }
+    const native = job.mode === 'native' || job.mode === 'bound'
+
+    if (job.mode === 'native') {
+      try {
+        await fork(job, show)
+      } catch (e) {
+        show(e.message, {
+          '改用空白会话': () => request('fallback'),
+          ...(!job.isEmbed ? {'关闭此分页': {run: () => request('cancel', {closeTab: true}), alt: true}} : {'收起': {run: close, alt: true}})
+        })
         return
       }
     }
-    const expected=path()
-    let saved=native
-    const copy=async()=>{await navigator.clipboard.writeText(job.draft); render('已复制，请在下方粘贴。')}
-    const fill=()=>{
-      if (expected!==path() || path()===job.source || (!native && isChat())) {
-        render('地址已变化，请检查会话。',false)
+
+    if (job.autoSubmit) {
+      const sent = await autoSendAndHarvest(job, show, host)
+      if (sent) return
+    }
+
+    const expected = path()
+    let saved = native
+    const copy = async () => {
+      await navigator.clipboard.writeText(job.draft)
+      render('已复制，请在下方粘贴。')
+    }
+    const fill = async autoSend => {
+      if (expected !== path() || path() === job.source || (!native && isChat())) {
+        render('地址已变化，请检查会话。', false)
         return
       }
-      const editor=document.querySelector('rich-textarea .ql-editor[contenteditable="true"]')
-      if (!editor || editor.innerText.trim()) return render('输入框未就绪或已有内容，请自行粘贴。',false)
-      editor.focus()
-      document.execCommand('insertText',false,job.draft)
-      render(editor.innerText.trim() ? '请核对后手动发送。' : '请复制并手动粘贴。',false)
+      const editor = findEditor()
+      if (!editor || normalize(editor.innerText)) return render('输入框未就绪或已有内容，请自行粘贴。', false)
+      const ok = writeDraftToEditor(editor, job.draft)
+      if (ok && autoSend) {
+        const btn = await wait(() => findSendButton(), 2000).catch(() => null)
+        btn?.click()
+        render('已填入并发送，回答完成后可一键采纳关闭。', false)
+        return
+      }
+      render(ok ? '请核对后发送，或点击一键采纳关闭。' : '请复制并手动粘贴。', false)
     }
-    function render(label, allowFill=true) {
-      show(label,{...(allowFill?{'填入草稿':fill}:{}),'复制':copy,...(!saved?{'关联此会话':async()=>{
-        if (!isChat() || !await request('bind',{url:location.href})) return render('请在发送后关联，或手动保存链接。',false)
-        saved=true
-        render('分支已关联。',false)
-      }}:{}),'收起':close})
+
+    function render(label, allowFill = true) {
+      show(label, {
+        ...(allowFill ? {'填入并发送': () => fill(true), '仅填入草稿': {run: () => fill(false), alt: true}} : {}),
+        '复制': {run: copy, alt: true},
+        ...(!saved ? {
+          '关联此会话': async () => {
+            if (!isChat() || !await request('bind', {url: location.href})) {
+              return render('请在发送后关联，或手动保存链接。', false)
+            }
+            saved = true
+            render('分支已关联。', false)
+          }
+        } : {}),
+        '采纳回答并关闭': async () => {
+          await request('complete', {id: job.id, url: location.href, answer: getLatestAnswerText(), closeTab: !job.isEmbed})
+          host.remove()
+        },
+        '收起': {run: close, alt: true}
+      })
     }
-    render(native?'已关联原生分支。':'新会话 · 发送后请关联。')
+    render(native ? '已关联原生分支。' : '新会话 · 发送后将关联。')
   }
-  request('hello').then(job=>job && run(job)).catch(()=>{})
+
+  chrome.runtime.onMessage.addListener((m, _sender, reply) => {
+    if (m?.type === 'harvest') {
+      reply({answer: getLatestAnswerText()})
+      return false
+    }
+    return false
+  })
+
+  request('hello').then(job => job && run(job)).catch(() => {})
 })()
