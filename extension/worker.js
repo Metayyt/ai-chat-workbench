@@ -1,7 +1,8 @@
 import {
   route, pageUrl, validateChild, branch, compose, normalizeSettings,
   formatBranchChatTitle, cleanParentTitle, sameGeminiAccount,
-  sameConversationTarget, createScheduleTask, formatWakePrompt
+  sameConversationTarget, createScheduleTask, formatWakePrompt,
+  TAONEX_SWARM_ORIGIN
 } from './core.js'
 
 const {local, session} = chrome.storage
@@ -670,6 +671,15 @@ async function handle(m, sender) {
       }
       return {id: n.id}
     }
+    if (m.type === 'openTaonexFallback') {
+      const snippet = String(m.text || '').trim().slice(0, 1600)
+      const targetUrl = `${TAONEX_SWARM_ORIGIN}/?swarm=1${snippet ? '&prefill=' + encodeURIComponent(snippet) : ''}`
+      const createOpts = {url: targetUrl, active: true}
+      if (typeof tab?.windowId === 'number') createOpts.windowId = tab.windowId
+      if (typeof tab?.index === 'number') createOpts.index = tab.index + 1
+      await chrome.tabs.create(createOpts)
+      return {opened: 'taonex'}
+    }
 
     const slotKey = isEmbedGemini ? embedJobKey : tabJobKey(tab.id)
     const job = (await session.get(slotKey))[slotKey]
@@ -945,6 +955,30 @@ async function handle(m, sender) {
     const fresh = branch(nodes, {source: m.source, quote: m.quote, question: m.question, branchPrefix: cfg.branchPrefix})
     await local.set({nodes: [fresh, ...nodes]})
     return fresh.id
+  }
+  if (m.type === 'dispatchToTaonex') {
+    if (chrome.tabs?.query && chrome.tabs?.sendMessage) {
+      const winTabs = m.windowId
+        ? await chrome.tabs.query({windowId: m.windowId}).catch(() => [])
+        : await chrome.tabs.query({}).catch(() => [])
+      const candidates = [
+        ...winTabs.filter(t => t.active && route(t.url || '')?.site === 'Gemini'),
+        ...winTabs.filter(t => !t.active && route(t.url || '')?.site === 'Gemini')
+      ]
+      for (const t of candidates) {
+        if (typeof t?.id !== 'number') continue
+        const resp = await chrome.tabs.sendMessage(t.id, {
+          type: 'relayToTaonex',
+          title: m.title || '',
+          text: m.text || '',
+          url: m.url || ''
+        }).catch(() => null)
+        if (resp?.delivered === 'companion') {
+          return {delivered: 'companion'}
+        }
+      }
+    }
+    return {delivered: 'web'}
   }
 
   const n = nodes.find(x => x.id === m.id)

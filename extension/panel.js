@@ -1,7 +1,7 @@
 import {
   route, flatten, merge, compose, markdown, packet,
   normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle, cleanParentTitle,
-  parseDurationMs, AGENT_SCHEDULE_PROTOCOL_HINT
+  parseDurationMs, AGENT_SCHEDULE_PROTOCOL_HINT, TAONEX_SWARM_ORIGIN, taonexBrief
 } from './core.js'
 
 const $ = id => document.getElementById(id)
@@ -636,6 +636,36 @@ on('justClose', async () => {
   toast('已关闭分页')
 })
 
+async function dispatchCurrentNodeToTaonex() {
+  const n = current()
+  if (!n) return toast('请先选择一个分支')
+  const text = taonexBrief(n)
+  if (!text) return toast('暂无可派发的方案内容')
+  try { await navigator.clipboard.writeText(text) } catch {}
+  const res = await send('dispatchToTaonex', {
+    title: n.title || 'Gemini 分支方案',
+    text,
+    url: n.url || n.source || ''
+  }).catch(() => ({delivered: 'web'}))
+  if (res?.delivered === 'companion') {
+    toast('🚀 已送入道生 Companion 侧边栏（可在侧栏顶部切换至道生发送）')
+    return
+  }
+  const snippet = text.slice(0, 1500)
+  const targetUrl = `${TAONEX_SWARM_ORIGIN}/?swarm=1&prefill=${encodeURIComponent(snippet)}`
+  const win = window.open(targetUrl, '_blank')
+  if (win) {
+    for (const delay of [700, 1600, 2900]) {
+      setTimeout(() => {
+        try { win.postMessage({type: 'TAONEX_PREFILL_COMPOSE', text}, TAONEX_SWARM_ORIGIN) } catch {}
+      }, delay)
+    }
+  }
+  toast('🚀 已打开道生 Swarm 工作台并预填完整方案')
+}
+
+on('toTaonex', dispatchCurrentNodeToTaonex)
+on('handoffTaonex', dispatchCurrentNodeToTaonex)
 on('handoff', async () => {
   await navigator.clipboard.writeText(compose(current()))
   await send('open', {mode: 'handoff'})

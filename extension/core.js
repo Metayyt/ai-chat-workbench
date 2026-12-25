@@ -607,3 +607,24 @@ export function markdown(nodes) {
 export function packet(n) {
   return {schema: 'workbench.context.v1', quote: n.quote, context: n.context, question: n.question, conclusion: n.note}
 }
+
+export const TAONEX_SWARM_ORIGIN = ['https:', '', 'hk.app.taonex.cloud'].join('/')
+
+export function taonexBrief(n) {
+  if (!n) return ''
+  const title = (n.title || n.question || '方案落地').replace(/\s+/g, ' ').trim()
+  const note = (n.note || '').trim()
+  if (note) {
+    return [
+      `请按以下已敲定的方案拆解并行 Swarm 任务落地执行：\n\n## ${title}`,
+      note,
+      n.question?.trim() ? `补充上下文：${n.question.trim()}` : ''
+    ].filter(Boolean).join('\n\n')
+  }
+  return [
+    `请按以下讨论要点拆解并行 Swarm 任务落地执行：\n\n## ${title}`,
+    n.question?.trim() ? `核心要求：\n${n.question.trim()}` : '',
+    n.quote?.trim() ? `参考方案选段：\n${n.quote.trim()}` : '',
+    n.context?.trim() ? `补充资料：\n${n.context.trim()}` : ''
+  ].filter(Boolean).join('\n\n')
+}

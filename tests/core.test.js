@@ -6,7 +6,7 @@ import {
   normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken,
   cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle, isGenericPlaceholderTitle,
   sameConversationTarget, parseDurationMs, extractAgentScheduleDirectives,
-  createScheduleTask, formatWakePrompt, AGENT_SCHEDULE_PROTOCOL_HINT
+  createScheduleTask, formatWakePrompt, AGENT_SCHEDULE_PROTOCOL_HINT, taonexBrief
 } from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
@@ -267,11 +267,14 @@ test('restores nested nodes independent of storage order', () => {
   assert.match(markdown([nested, linked]), /↳ 追问/)
 })
 
-test('handoff contains only opt-in text, no source or metadata', () => {
-  const n = {...linked, question: '为什么？', context: '参考', note: '结论'}
+test('handoff contains only opt-in text, no source or metadata, and taonexBrief formats Swarm brief cleanly', () => {
+  const n = {...linked, title: 'D6 指针审计', question: '为什么？', context: '参考', note: '1. 合入 master\n2. 自动验绿'}
   assert.match(compose(n), /参考.*为什么/s)
   assert.doesNotMatch(compose(n), /结论|https/)
   assert.deepEqual(Object.keys(packet(n)), ['schema', 'quote', 'context', 'question', 'conclusion'])
+  assert.match(taonexBrief(n), /## D6 指针审计.*1\. 合入 master/s)
+  const draftOnly = {...linked, title: '草稿方案', question: '并行拆解两仓', note: ''}
+  assert.match(taonexBrief(draftOnly), /并行拆解两仓.*开始研究/s)
 })
 
 test('extension capabilities and destinations are closed by default', () => {

@@ -840,6 +840,36 @@
     return normalize(last.innerText || last.textContent || '')
   }
 
+  function dispatchToTaonexPage({title, text, url}) {
+    return new Promise(resolve => {
+      const requestId = crypto.randomUUID()
+      let settled = false
+      const finish = val => {
+        if (settled) return
+        settled = true
+        window.removeEventListener('message', onAck)
+        resolve(val)
+      }
+      const onAck = ev => {
+        if (ev.source !== window) return
+        const d = ev.data
+        if (d && d.source === 'taonex-companion-ack' && d.requestId === requestId) {
+          finish({delivered: 'companion'})
+        }
+      }
+      window.addEventListener('message', onAck)
+      window.postMessage({
+        source: 'acw-to-taonex',
+        type: 'TAONEX_DISPATCH',
+        requestId,
+        title: title || '',
+        text: text || '',
+        url: url || location.href
+      }, '*')
+      setTimeout(() => finish({delivered: 'fallback'}), 200)
+    })
+  }
+
   function offer() {
     if (!isAlive()) return
     bubble?.remove()
@@ -916,7 +946,34 @@
 
     const actions = {
       '⑂ 侧边追问': () => submitCapture(true, directNotebookMode),
-      '摘录': {run: () => submitCapture(false, false), alt: true}
+      '摘录': {run: () => submitCapture(false, false), alt: true},
+      '🚀 送到道生': {
+        run: async () => {
+          const extra = input.value.trim()
+          const fullText = extra
+            ? `请按以下要求与方案选段拆解并行任务执行：\n\n${extra}\n\n参考选段：\n${quote}`
+            : `请按以下方案选段拆解并行任务落地执行：\n\n${quote}`
+          try { await navigator.clipboard.writeText(fullText) } catch {}
+          const ack = await dispatchToTaonexPage({
+            title: parentTitle || 'Gemini 方案选段',
+            text: fullText,
+            url: location.href
+          })
+          if (ack.delivered === 'companion') {
+            show('🚀 已送入道生 Companion 侧边栏')
+            setTimeout(() => host.remove(), 1200)
+            return
+          }
+          await request('openTaonexFallback', {
+            title: parentTitle || 'Gemini 方案选段',
+            text: fullText,
+            url: location.href
+          })
+          show('🚀 已打开道生 Swarm 工作台并复制方案')
+          setTimeout(() => host.remove(), 1300)
+        },
+        alt: true
+      }
     }
 
     show('', actions, input)
@@ -1904,6 +1961,14 @@
           .filter(x => x.id && x.url)
         reply({notebooks: list, activeNotebook: detectActiveNotebook()})
       })()
+      return true
+    }
+    if (m?.type === 'relayToTaonex') {
+      dispatchToTaonexPage({
+        title: m.title || '',
+        text: m.text || '',
+        url: m.url || location.href
+      }).then(res => reply(res)).catch(() => reply({delivered: 'fallback'}))
       return true
     }
     return false
