@@ -45,6 +45,18 @@ const migrated = ready.then(async () => {
   }
 }).catch(() => {})
 
+async function notifyGeminiTabsStateUpdated() {
+  if (!chrome.tabs?.query || !chrome.tabs?.sendMessage) return
+  const tabs = await chrome.tabs.query({
+    url: ['https://gemini.google.com/*', 'https://notebook.google.com/*', 'https://notebooklm.google.com/*']
+  }).catch(() => [])
+  for (const t of tabs) {
+    if (typeof t?.id === 'number') {
+      chrome.tabs.sendMessage(t.id, {type: 'acwStateUpdated'}).catch(() => {})
+    }
+  }
+}
+
 export async function reinjectOpenGeminiTabs() {
   if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return
   const tabs = await chrome.tabs.query({
@@ -156,7 +168,14 @@ async function openPopup(targetUrl, windowId, job) {
   await session.set({[ownerKey(tabId)]: windowId})
   if (job) {
     await session.set({
-      [tabJobKey(tabId)]: {...job, phase: 'init', expires: Date.now() + 600000},
+      [tabJobKey(tabId)]: {
+        ...job,
+        phase: 'init',
+        draftSent: false,
+        claimedByInstance: '',
+        boundInstance: '',
+        expires: Date.now() + 600000
+      },
       [branchTabKey(job.id)]: tabId
     })
   }
@@ -185,7 +204,14 @@ async function openInWindowTab(targetUrl, windowId, job, cfg, originTabId = null
   if (windowId) state[ownerKey(tabId)] = windowId
   if (typeof originTab?.id === 'number') state[parentTabKey(tabId)] = originTab.id
   if (job) {
-    state[tabJobKey(tabId)] = {...job, phase: 'init', expires: Date.now() + 600000}
+    state[tabJobKey(tabId)] = {
+      ...job,
+      phase: 'init',
+      draftSent: false,
+      claimedByInstance: '',
+      boundInstance: '',
+      expires: Date.now() + 600000
+    }
     state[branchTabKey(job.id)] = tabId
   }
   await session.set(state)
@@ -200,17 +226,39 @@ async function openSurface(url, windowId, job, cfg, originTabId = null, resumeId
 
   if (cfg.openMode === 'embed' && target.site === 'Gemini') {
     const seq = ++launchSeq
+    const curEmbed = (await session.get('embedView')).embedView
+    // Fast-path: if #embedFrame is ALREADY live on the exact source conversation for a native fork,
+    // fork in-place in 0ms without tearing down & re-downloading the 4MB Gemini SPA!
+    const canReuseLiveEmbed = Boolean(
+      job &&
+      job.mode === 'native' &&
+      curEmbed?.url &&
+      sameConversationTarget(curEmbed.url, target.url)
+    )
     const state = {
       embedView: {
         url: target.url,
         nodeId: job?.id || resumeId || '',
+        windowId: windowId || null,
         ts: Date.now(),
         seq,
-        ...(forceEmbedReload ? {forceReload: true} : {})
+        reuseLiveFrame: canReuseLiveEmbed,
+        forceReload: canReuseLiveEmbed ? false : Boolean(forceEmbedReload)
       }
     }
-    if (job) state[embedJobKey] = {...job, seq, phase: 'init', expires: Date.now() + 600000}
-    else await session.remove(embedJobKey)
+    if (job) {
+      state[embedJobKey] = {
+        ...job,
+        seq,
+        phase: 'init',
+        draftSent: false,
+        claimedByInstance: '',
+        boundInstance: '',
+        expires: Date.now() + 600000
+      }
+    } else {
+      await session.remove(embedJobKey)
+    }
     await session.set(state)
     if (windowId) chrome.sidePanel.open({windowId}).catch(() => {})
     return {opened: 'embed', embedUrl: target.url, nodeId: job?.id || resumeId || ''}
@@ -241,16 +289,16 @@ async function launchBranchNode(n, requestedMode, windowId, cfg, originTabId = n
     effectiveMode = 'notebook'
     start = nbUrl
   } else if (requestedMode === 'native') {
-    if (from?.isWorkspace) {
+    if (from?.isWorkspace || n.canNativeFork === false) {
       if (nbUrl) {
         effectiveMode = 'notebook'
         start = nbUrl
-      } else if (from.gemUrl) {
+      } else if (from?.gemUrl) {
         effectiveMode = 'fresh'
         start = from.gemUrl
       } else {
         effectiveMode = 'fresh'
-        start = from.home
+        start = from?.home || 'https://gemini.google.com/app'
       }
     } else {
       if (!n.anchor || n.role !== 'answer' || from?.site !== 'Gemini') {
@@ -514,7 +562,16 @@ async function handle(m, sender) {
     if (m.type === 'embedUrlSync' && isEmbedGemini) {
       const cur = (await session.get('embedView')).embedView
       if (cur && cur.url !== src.url) {
-        await session.set({embedView: {...cur, url: src.url, forceReload: false, ts: Date.now()}})
+        await session.set({
+          embedView: {
+            ...cur,
+            url: src.url,
+            internalSync: true,
+            reuseLiveFrame: false,
+            forceReload: false,
+            ts: Date.now()
+          }
+        })
       }
       return true
     }
@@ -663,13 +720,31 @@ async function handle(m, sender) {
           launchMode = 'notebook'
         } else if (route(n.source)?.isWorkspace && resolveNotebookUrlForNode(n)) {
           launchMode = 'notebook'
-        } else if (n.anchor && n.role === 'answer') {
+        } else if (n.canNativeFork === false && resolveNotebookUrlForNode(n)) {
+          launchMode = 'notebook'
+        } else if (n.anchor && n.role === 'answer' && n.canNativeFork !== false) {
           launchMode = 'native'
         }
         const launched = await launchBranchNode(n, launchMode, owner, cfg, isTopGemini ? tab.id : null)
         return {id: n.id, ...launched}
       }
       return {id: n.id}
+    }
+    if (m.type === 'relayTaonexFromEmbed' && chrome.tabs?.query && chrome.tabs?.sendMessage) {
+      const winTabs = tab?.windowId
+        ? await chrome.tabs.query({windowId: tab.windowId}).catch(() => [])
+        : await chrome.tabs.query({}).catch(() => [])
+      for (const t of winTabs.filter(x => route(x.url || '')?.site === 'Gemini')) {
+        if (typeof t?.id !== 'number') continue
+        const resp = await chrome.tabs.sendMessage(t.id, {
+          type: 'relayToTaonex',
+          title: m.title || '',
+          text: m.text || '',
+          url: m.url || ''
+        }).catch(() => null)
+        if (resp?.delivered === 'companion') return {delivered: 'companion'}
+      }
+      return {delivered: 'fallback'}
     }
     if (m.type === 'openTaonexFallback') {
       const snippet = String(m.text || '').trim().slice(0, 1600)
@@ -688,6 +763,8 @@ async function handle(m, sender) {
     if (!n || (route(n.source)?.site === 'Gemini' && !sameGeminiAccount(route(n.source).home, src.home))) return null
 
     if (m.type === 'hello') {
+      if (job.draftSent) return null
+      const inst = typeof m.instanceId === 'string' ? m.instanceId : ''
       const chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       const payload = {
         id: n.id,
@@ -696,6 +773,7 @@ async function handle(m, sender) {
         notebookUrl: resolveNotebookUrlForNode(n),
         notebookTitle: n.notebookTitle || '',
         quote: n.quote,
+        question: n.question || '',
         anchor: n.anchor,
         turnIndex: typeof n.turnIndex === 'number' ? n.turnIndex : -1,
         draft: compose(n),
@@ -706,34 +784,87 @@ async function handle(m, sender) {
         isEmbed: isEmbedGemini,
         settings: cfg
       }
-      if (job.phase === 'init') {
-        if (job.mode === 'native') {
-          const expectedSrc = route(n.source)
-          if (src.id !== expectedSrc?.id || src.kind !== expectedSrc?.kind) return null
-          await session.set({[slotKey]: {...job, phase: 'forking'}})
+
+      if (job.mode === 'native') {
+        const expectedSrc = route(n.source)
+        // 1. On the source conversation (including reloads or /u/0 redirects before fork finishes)
+        if (src.id === expectedSrc?.id && !src.isWorkspace && !expectedSrc?.isWorkspace && !n.url) {
+          if (inst && job.claimedByInstance === inst) return null
+          await session.set({[slotKey]: {...job, phase: 'forking', claimedByInstance: inst}})
           return {...payload, mode: 'native'}
         }
-        if (job.mode === 'notebook') {
-          const expectedNbId = route(job.targetUrl || resolveNotebookUrlForNode(n))?.notebookId
-          if (!src.notebookId || (expectedNbId && src.notebookId !== expectedNbId)) return null
+        // 2. On the newly branched child conversation (whether SPA or full reload, even if bind already ran, until draftSent!)
+        if (src.id && !src.isWorkspace && src.id !== expectedSrc?.id) {
+          if (!n.url) {
+            n.url = validateChild(nodes, n, src.url, 'Gemini')
+            n.chatTitle = chatTitle
+            n.status = job.autoSubmit ? 'answering' : 'linked'
+            await local.set({nodes})
+          }
+          if (sameConversationTarget(src.url, n.url)) {
+            if (inst && job.boundInstance === inst) return null
+            const nextSession = {[slotKey]: {...job, phase: 'answering', boundInstance: inst}}
+            if (isEmbedGemini) {
+              const curEmbed = (await session.get('embedView')).embedView
+              nextSession.embedView = {
+                ...(curEmbed || {}),
+                url: n.url,
+                nodeId: n.id,
+                internalSync: true,
+                reuseLiveFrame: false,
+                forceReload: false,
+                ts: Date.now()
+              }
+            }
+            await session.set(nextSession)
+            return {...payload, mode: 'bound'}
+          }
+        }
+        return null
+      }
+
+      if (job.mode === 'notebook') {
+        const expectedNbId = route(job.targetUrl || resolveNotebookUrlForNode(n))?.notebookId
+        if (src.notebookId && (!expectedNbId || src.notebookId === expectedNbId)) {
+          if (inst && job.claimedByInstance === inst) return null
           n.status = job.autoSubmit ? 'answering' : n.status
           await local.set({nodes})
-          await session.set({[slotKey]: {...job, phase: 'answering'}})
+          await session.set({[slotKey]: {...job, phase: 'answering', claimedByInstance: inst}})
           return {...payload, mode: 'notebook'}
         }
-        if (job.mode === 'fresh' && src.id && !src.isWorkspace) return null
-        await session.set({[slotKey]: {...job, phase: 'forking'}})
-        return {...payload, mode: job.mode}
+        if (n.url && sameConversationTarget(src.url, n.url)) {
+          if (inst && job.boundInstance === inst) return null
+          await session.set({[slotKey]: {...job, phase: 'answering', boundInstance: inst}})
+          return {...payload, mode: 'bound'}
+        }
+        return null
       }
-      if (job.phase === 'forking' && job.mode === 'native' && src.id && !src.isWorkspace && src.id !== route(n.source)?.id && !n.url) {
-        n.url = validateChild(nodes, n, src.url, 'Gemini')
-        n.chatTitle = chatTitle
-        n.status = job.autoSubmit ? 'answering' : 'linked'
-        await local.set({nodes})
-        await session.set({[slotKey]: {...job, phase: 'answering'}})
-        return {...payload, mode: 'bound'}
+
+      if (job.mode === 'fresh') {
+        if (!src.id || src.isWorkspace) {
+          if (inst && job.claimedByInstance === inst) return null
+          await session.set({[slotKey]: {...job, phase: 'forking', claimedByInstance: inst}})
+          return {...payload, mode: 'fresh'}
+        }
+        if (n.url && sameConversationTarget(src.url, n.url)) {
+          if (inst && job.boundInstance === inst) return null
+          await session.set({[slotKey]: {...job, phase: 'answering', boundInstance: inst}})
+          return {...payload, mode: 'bound'}
+        }
+        return null
       }
+
       return null
+    }
+
+    if (m.type === 'markSent') {
+      const nextJob = {...job, draftSent: true, phase: 'answering'}
+      await session.set({[slotKey]: nextJob})
+      if (n.status !== 'done') {
+        n.status = 'answering'
+        await local.set({nodes})
+      }
+      return true
     }
 
     if (m.type === 'bind' && (job.phase === 'forking' || job.phase === 'answering')) {
@@ -746,9 +877,21 @@ async function handle(m, sender) {
       n.chatTitle = n.chatTitle || formatBranchChatTitle(n, cfg.branchPrefix)
       n.status = job.autoSubmit ? 'answering' : 'linked'
       await local.set({nodes})
-      const nextState = {[slotKey]: {...job, phase: 'answering'}}
-      if (isEmbedGemini) nextState.embedView = {url: actual.url, nodeId: n.id, ts: Date.now()}
-      else nextState[branchTabKey(n.id)] = tab.id
+      const curEmbed = isEmbedGemini ? (await session.get('embedView')).embedView : null
+      const nextState = {[slotKey]: {...job, phase: 'answering', boundInstance: m.instanceId || job.boundInstance || ''}}
+      if (isEmbedGemini) {
+        nextState.embedView = {
+          ...(curEmbed || {}),
+          url: actual.url,
+          nodeId: n.id,
+          internalSync: true,
+          reuseLiveFrame: false,
+          forceReload: false,
+          ts: Date.now()
+        }
+      } else {
+        nextState[branchTabKey(n.id)] = tab.id
+      }
       await session.set(nextState)
       return true
     }
@@ -769,6 +912,7 @@ async function handle(m, sender) {
       n.status = 'done'
       await local.set({nodes})
       await session.remove(slotKey)
+      notifyGeminiTabsStateUpdated().catch(() => {})
       if (m.closeTab && !isEmbedGemini && tab?.id) {
         await session.remove(branchTabKey(n.id))
         await closeTrackedTab(tab.id)
@@ -777,6 +921,8 @@ async function handle(m, sender) {
     }
 
     if (m.type === 'fallback' && (job.mode === 'native' || job.mode === 'notebook')) {
+      if (typeof m.seq === 'number' && job.seq && m.seq !== job.seq) return false
+      if (job.claimedByInstance && m.instanceId && m.instanceId !== job.claimedByInstance) return false
       const nbUrl = resolveNotebookUrlForNode(n)
       const from = route(n.source)
       const targetUrl = (job.mode === 'native' && nbUrl)
@@ -784,9 +930,21 @@ async function handle(m, sender) {
         : (from?.gemUrl || src.home)
       const nextMode = (job.mode === 'native' && nbUrl) ? 'notebook' : 'fresh'
       const seq = ++launchSeq
-      await session.set({[slotKey]: {...job, mode: nextMode, targetUrl, seq, phase: 'init'}})
+      await session.set({
+        [slotKey]: {
+          ...job,
+          mode: nextMode,
+          targetUrl,
+          seq,
+          phase: 'init',
+          draftSent: false,
+          claimedByInstance: '',
+          boundInstance: ''
+        }
+      })
       if (isEmbedGemini) {
-        await session.set({embedView: {url: targetUrl, nodeId: n.id, seq, ts: Date.now(), forceReload: true}})
+        const curEv = (await session.get('embedView')).embedView
+        await session.set({embedView: {url: targetUrl, nodeId: n.id, windowId: curEv?.windowId || null, seq, ts: Date.now(), forceReload: true}})
       } else {
         await chrome.tabs.update(tab.id, {url: targetUrl})
       }
@@ -809,6 +967,7 @@ async function handle(m, sender) {
   if (m.type === 'setSettings') {
     const next = normalizeSettings({...cfg, ...(m.settings || {})})
     await local.set({settings: next, settingsVersion: 3})
+    notifyGeminiTabsStateUpdated().catch(() => {})
     return next
   }
   if (m.type === 'getActiveConversation') {
@@ -1064,7 +1223,6 @@ function enqueueWork(fn) {
   return next
 }
 
-// Re-arm alarms & run any overdue schedules immediately upon service worker startup
 migrated.then(() => enqueueWork(() => processDueSchedules())).catch(() => {})
 
 chrome.runtime.onMessage.addListener((m, sender, reply) => {

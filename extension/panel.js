@@ -1,7 +1,8 @@
 import {
   route, flatten, merge, compose, markdown, packet,
   normalizeSettings, DEFAULT_SETTINGS, formatBranchChatTitle, cleanParentTitle,
-  parseDurationMs, AGENT_SCHEDULE_PROTOCOL_HINT, TAONEX_SWARM_ORIGIN, taonexBrief
+  parseDurationMs, AGENT_SCHEDULE_PROTOCOL_HINT, TAONEX_SWARM_ORIGIN, taonexBrief,
+  sameConversationTarget
 } from './core.js'
 
 const $ = id => document.getElementById(id)
@@ -13,8 +14,10 @@ let activeBranchTabs = {}
 let activeTab = 'tree'
 let activeEmbedNodeId = ''
 let currentEmbedUrl = ''
+let liveFrameUrl = ''
 let lastEmbedSeq = -1
 let boundConvTitle = ''
+let reuseWatchdog = null
 
 const current = () => nodes.find(x => x.id === selected)
 const fields = ['title', 'question', 'context', 'note', 'project']
@@ -376,20 +379,35 @@ function renderSettingsUI() {
 }
 
 let navBounceTimer = null
+function hasActiveEmbedDocument() {
+  const frame = $('embedFrame')
+  const attrSrc = frame.getAttribute('src') || ''
+  return !frame.hidden && Boolean(attrSrc && attrSrc !== 'about:blank' && /^https:\/\//.test(attrSrc))
+}
+
 function navigateEmbedFrame(url, forceReload = false) {
   const frame = $('embedFrame')
   clearTimeout(navBounceTimer)
+  clearTimeout(reuseWatchdog)
   const attrSrc = frame.getAttribute('src') || ''
-  if (!forceReload && (frame.src === url || attrSrc === url)) return
+  const alreadyShowingSame = hasActiveEmbedDocument() && (
+    liveFrameUrl === url ||
+    (liveFrameUrl && sameConversationTarget(liveFrameUrl, url)) ||
+    frame.src === url ||
+    attrSrc === url
+  )
+  if (!forceReload && alreadyShowingSame) return
+
+  liveFrameUrl = url
   if (forceReload && (frame.src === url || attrSrc === url)) {
     frame.src = 'about:blank'
-    navBounceTimer = setTimeout(() => { frame.src = url }, 20)
+    navBounceTimer = setTimeout(() => { frame.src = url }, 16)
   } else {
     frame.src = url
   }
 }
 
-function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceReload = false) {
+function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceReload = false, reuseLiveFrame = false) {
   if (!url) return
   currentEmbedUrl = url
   activeEmbedNodeId = nodeId || ''
@@ -398,7 +416,29 @@ function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceRe
   $('embedEmpty').hidden = true
   $('embedFrame').hidden = false
   $('liveDot').hidden = false
-  navigateEmbedFrame(url, forceReload)
+
+  if (reuseLiveFrame && hasActiveEmbedDocument()) {
+    // Frame is already live on this exact conversation! Wake gemini.js directly via verified extension-origin postMessage
+    // (since chrome.storage.session has TRUSTED_CONTEXTS accessLevel and does not fire onChanged in content scripts).
+    const pingEmbed = () => {
+      try {
+        const targetOrigin = new URL(url).origin
+        $('embedFrame').contentWindow?.postMessage({source: 'acw-panel', type: 'ACW_EMBED_WAKE', nodeId}, targetOrigin)
+      } catch {}
+    }
+    pingEmbed()
+    setTimeout(pingEmbed, 65)
+    clearTimeout(reuseWatchdog)
+    reuseWatchdog = setTimeout(async () => {
+      const job = (await session.get('job:embed'))['job:embed']
+      if (job && job.id === nodeId && !job.claimedByInstance && !job.boundInstance) {
+        navigateEmbedFrame(url, true)
+      }
+    }, 1600)
+  } else {
+    navigateEmbedFrame(url, forceReload)
+  }
+
   renderNotebooksUI()
   if (focusView) switchTab('chat')
 }
@@ -406,7 +446,9 @@ function showEmbed(url, nodeId = '', focusView = true, customTitle = '', forceRe
 function hideEmbed() {
   activeEmbedNodeId = ''
   currentEmbedUrl = ''
+  liveFrameUrl = ''
   clearTimeout(navBounceTimer)
+  clearTimeout(reuseWatchdog)
   $('embedFrame').src = 'about:blank'
   $('embedFrame').hidden = true
   $('embedEmpty').hidden = false
@@ -711,13 +753,31 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
     if (changes.embedView?.newValue?.url) {
       const ev = changes.embedView.newValue
-      const isNewSeq = Boolean(ev.forceReload) && (typeof ev.seq !== 'number' || ev.seq !== lastEmbedSeq)
+      if (ev.windowId && windowId && ev.windowId !== windowId) return
+      // Critical fix: internal SPA URL syncs (pushState after Branch in new chat / Notebook send)
+      // must ONLY update UI state and NEVER reset frame.src!
+      if (ev.internalSync && hasActiveEmbedDocument()) {
+        currentEmbedUrl = ev.url
+        liveFrameUrl = ev.url
+        if (ev.nodeId) activeEmbedNodeId = ev.nodeId
+        const n = nodes.find(x => x.id === activeEmbedNodeId) || current()
+        $('embedTitle').textContent = conciseEmbedLabel(n, ev.url)
+        renderNotebooksUI()
+        return
+      }
+      const isNewSeq = typeof ev.seq === 'number' && ev.seq !== lastEmbedSeq
       if (typeof ev.seq === 'number') lastEmbedSeq = ev.seq
-      const alreadyRunningSameNode = !isNewSeq && activeEmbedNodeId && activeEmbedNodeId === ev.nodeId && !$('embedFrame').hidden
+      if (ev.reuseLiveFrame && hasActiveEmbedDocument()) {
+        showEmbed(ev.url, ev.nodeId, true, '', false, true)
+        return
+      }
+      const shouldReload = Boolean(ev.forceReload && isNewSeq)
+      const alreadyRunningSameNode = !shouldReload && activeEmbedNodeId && activeEmbedNodeId === ev.nodeId && hasActiveEmbedDocument()
       if (!alreadyRunningSameNode) {
-        showEmbed(ev.url, ev.nodeId, true, '', isNewSeq)
+        showEmbed(ev.url, ev.nodeId, true, '', shouldReload, false)
       } else {
         currentEmbedUrl = ev.url
+        liveFrameUrl = ev.url
         const n = nodes.find(x => x.id === ev.nodeId) || current()
         $('embedTitle').textContent = conciseEmbedLabel(n, ev.url)
         renderNotebooksUI()
@@ -725,6 +785,12 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       }
     } else if (changes.embedView && !changes.embedView.newValue) {
       $('liveDot').hidden = true
+    }
+    if (changes.wakeEmbed?.newValue && hasActiveEmbedDocument()) {
+      try {
+        const targetOrigin = new URL(currentEmbedUrl || changes.wakeEmbed.newValue.targetUrl).origin
+        $('embedFrame').contentWindow?.postMessage({source: 'acw-panel', type: 'ACW_EMBED_WAKE'}, targetOrigin)
+      } catch {}
     }
     if (Object.keys(changes).some(k => k.startsWith('branchTab:'))) {
       await refreshTrackedTabs()
@@ -787,7 +853,7 @@ select((await session.get(key))[key])
 const initialEmbed = (await session.get('embedView')).embedView
 if (initialEmbed?.url && settings.openMode === 'embed') {
   if (typeof initialEmbed.seq === 'number') lastEmbedSeq = initialEmbed.seq
-  showEmbed(initialEmbed.url, initialEmbed.nodeId, true, '', false)
+  showEmbed(initialEmbed.url, initialEmbed.nodeId, true, '', false, false)
 }
 discoverNotebooksFromTabs(false).catch(() => {})
 renderLibrary()

@@ -6,7 +6,8 @@ import {
   normalizeSettings, DEFAULT_SETTINGS, matchApprovalGroup, cleanApprovalToken,
   cleanParentTitle, formatBranchChatTitle, isSidebarBranchTitle, isGenericPlaceholderTitle,
   sameConversationTarget, parseDurationMs, extractAgentScheduleDirectives,
-  createScheduleTask, formatWakePrompt, AGENT_SCHEDULE_PROTOCOL_HINT, taonexBrief
+  createScheduleTask, formatWakePrompt, AGENT_SCHEDULE_PROTOCOL_HINT, taonexBrief,
+  stripZeroWidth
 } from '../extension/core.js'
 
 const source = 'https://gemini.google.com/u/1/app/root'
@@ -19,7 +20,7 @@ test('canonical links retain the account path, strip query & hash', () => {
   assert.equal(route(source).home, 'https://gemini.google.com/u/1/app')
 })
 
-test('Gemini Notebook, Notebook sub-chat, Gem, and notebook.google.com addresses route cleanly', () => {
+test('Gemini Notebook, Notebook sub-chat (/c/, /chat/, /app/), Gem, and notebook.google.com addresses route cleanly', () => {
   const notebook = 'https://gemini.google.com/notebook/4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294'
   assert.equal(route(notebook + '?hl=en-GB#top').url, notebook)
   assert.equal(route(notebook).id, '4e8a1c37-92d5-4b60-a3f7-6d0b5c18e294')
@@ -33,11 +34,18 @@ test('Gemini Notebook, Notebook sub-chat, Gem, and notebook.google.com addresses
   assert.equal(acctNb.url, 'https://gemini.google.com/u/1/notebook/nb-1')
   assert.equal(acctNb.notebookLmUrl, 'https://notebook.google.com/u/1/notebook/nb-1')
 
-  const nbSubChat = route('https://gemini.google.com/u/1/notebook/nb-1/chat-99?hl=zh')
-  assert.equal(nbSubChat.kind, 'notebook-chat')
-  assert.equal(nbSubChat.isWorkspace, false)
-  assert.equal(nbSubChat.id, 'chat-99')
-  assert.equal(nbSubChat.notebookUrl, 'https://gemini.google.com/u/1/notebook/nb-1')
+  for (const subUrl of [
+    'https://gemini.google.com/u/1/notebook/nb-1/chat-99?hl=zh',
+    'https://gemini.google.com/u/1/notebook/nb-1/c/chat-99?hl=zh',
+    'https://gemini.google.com/u/1/notebook/nb-1/chat/chat-99?hl=zh',
+    'https://gemini.google.com/u/1/notebook/nb-1/app/chat-99'
+  ]) {
+    const nbSubChat = route(subUrl)
+    assert.equal(nbSubChat.kind, 'notebook-chat')
+    assert.equal(nbSubChat.isWorkspace, false)
+    assert.equal(nbSubChat.id, 'chat-99')
+    assert.equal(nbSubChat.notebookUrl, 'https://gemini.google.com/u/1/notebook/nb-1')
+  }
 
   const standaloneNb = route('https://notebook.google.com/u/1/notebook/nb-1?authuser=1')
   assert.equal(standaloneNb.kind, 'notebooklm')
@@ -49,13 +57,23 @@ test('Gemini Notebook, Notebook sub-chat, Gem, and notebook.google.com addresses
   assert.equal(legacyNbLm.kind, 'notebooklm')
   assert.equal(legacyNbLm.notebookUrl, 'https://gemini.google.com/notebook/nb-legacy')
 
-  const gemChat = route('https://gemini.google.com/gem/my-gem/c-88')
+  const gemChat = route('https://gemini.google.com/gem/my-gem/c/c-88')
   assert.equal(gemChat.kind, 'gem-chat')
   assert.equal(gemChat.isWorkspace, false)
   assert.equal(gemChat.id, 'c-88')
 })
 
-test('sameConversationTarget matches /u/0 and root conversation URLs while isolating other threads & accounts', () => {
+test('stripZeroWidth purges Lexical/Quill zero-width markers cleanly across quotes, questions, titles, and directives', () => {
+  assert.equal(stripZeroWidth('\u200b\u200c\ufeff'), '')
+  assert.equal(stripZeroWidth('\u200b夜盘对齐\u200b'), '夜盘对齐')
+  assert.throws(() => branch([], {source, quote: ' \u200b\ufeff '}), /选段长度异常/)
+  const b = branch([], {source, quote: '\u200b核心选段\u200b', question: '\u200b怎么处理？\ufeff'})
+  assert.equal(b.quote, '核心选段')
+  assert.equal(b.question, '怎么处理？')
+  assert.equal(isGenericPlaceholderTitle('\u200bConversation with Gemini\u200b'), true)
+})
+
+test('sameConversationTarget and sub-branch inheritance work seamlessly across /u/0 and root conversation URLs', () => {
   assert.equal(
     sameConversationTarget('https://gemini.google.com/app/2e86e4bb386faa8e', 'https://gemini.google.com/u/0/app/2e86e4bb386faa8e?hl=en-GB#end'),
     true
@@ -72,6 +90,28 @@ test('sameConversationTarget matches /u/0 and root conversation URLs while isola
     sameConversationTarget('https://gemini.google.com/app', 'https://gemini.google.com/app'),
     false
   )
+
+  // Parent branch bound at /u/0/app/branch-1 -> sub-branch captured from /app/branch-1 inherits parent, project & notebookUrl!
+  const b1 = {
+    ...branch([], {
+      source: 'https://gemini.google.com/app/main-nb-chat',
+      notebookUrl: 'https://gemini.google.com/notebook/nb-taoquant',
+      notebookTitle: 'TaoQuant',
+      quote: '第一层选段',
+      question: '第一层问题'
+    }, 'b1'),
+    url: 'https://gemini.google.com/u/0/app/branch-1'
+  }
+  const sub2 = branch([b1], {
+    source: 'https://gemini.google.com/app/branch-1',
+    quote: '第二层子分支选段',
+    question: '第二层子分支追问',
+    canNativeFork: false
+  }, 'b2')
+  assert.equal(sub2.parent, 'b1', 'Sub-branch links to b1 despite /u/0 path difference')
+  assert.equal(sub2.notebookUrl, 'https://gemini.google.com/notebook/nb-taoquant', 'Sub-branch inherits parent Notebook URL')
+  assert.equal(sub2.project, 'TaoQuant', 'Sub-branch inherits parent Notebook project')
+  assert.equal(sub2.canNativeFork, false)
 })
 
 test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inline directives while ignoring protocol hint templates', () => {
@@ -82,10 +122,8 @@ test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inlin
   assert.equal(parseDurationMs('15秒'), 15000)
   assert.equal(parseDurationMs('2分钟'), 120000)
 
-  // Must NEVER trigger on our own protocol hint example
   assert.deepEqual(extractAgentScheduleDirectives(AGENT_SCHEDULE_PROTOCOL_HINT, now), [])
 
-  // 1. Fenced acw-schedule code block
   const d1 = extractAgentScheduleDirectives(
     '好的，我 3 分钟后回来检查。\n```acw-schedule\n{"delay":"3m","prompt":"检查 @qrt-c 合并进度并继续"}\n```',
     now
@@ -97,7 +135,6 @@ test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inlin
   assert.equal(d1[0].prompt, '检查 @qrt-c 合并进度并继续')
   assert.equal(d1[0].maxRuns, 1)
 
-  // 2. Rendered Gemini DOM code-block where Markdown backticks were stripped and "Copy code" button text is adjacent
   const d2 = extractAgentScheduleDirectives(
     '正在后台编译...\nacw-schedule\nCopy code\n{"delay": "30s", "every": "2m", "repeat": 4, "prompt": "轮询 epoch 43 收据状态"}',
     now
@@ -107,7 +144,6 @@ test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inlin
   assert.equal(d2[0].intervalMs, 120000)
   assert.equal(d2[0].maxRuns, 4)
 
-  // 3. Inline bracketed tag + cancel directive
   const d3 = extractAgentScheduleDirectives('[ACW_SCHEDULE: delay=45s | prompt=核查交易网关健康检查]', now)
   assert.equal(d3.length, 1)
   assert.equal(d3[0].delayMs, 45000)
@@ -117,7 +153,6 @@ test('Agent scheduled task parser extracts fenced, DOM-rendered, JSON, and inlin
   assert.equal(dCancel.length, 1)
   assert.equal(dCancel[0].action, 'cancel')
 
-  // 4. Task creation & wake prompt formatting
   const task = createScheduleTask({
     targetUrl: 'https://gemini.google.com/u/0/app/2e86e4bb386faa8e?hl=en-GB',
     chatTitle: '量化平台架构优化 - Google Gemini',
@@ -248,7 +283,7 @@ test('permission matcher strictly rejects off policy, destructive modals, and ge
   assert.equal(matchApprovalGroup(['a', 'b', 'c', 'd', '拒绝', '允许'], 'always'), -1)
 })
 
-test('refuses parent, duplicate child, different account, wrong site, workspace root and blank', () => {
+test('refuses parent, duplicate child, different account, wrong site, workspace root and blank, while remaining idempotent on self', () => {
   for (const url of [
     source,
     linked.url,
@@ -258,6 +293,7 @@ test('refuses parent, duplicate child, different account, wrong site, workspace 
     'https://chatgpt.com/c/test'
   ]) assert.throws(() => validateChild([linked], root, url, 'Gemini'))
   assert.equal(validateChild([root], root, linked.url, 'Gemini'), linked.url)
+  assert.equal(validateChild([linked], linked, linked.url, 'Gemini'), linked.url, 'Re-validating already-bound node against itself is idempotent')
 })
 
 test('restores nested nodes independent of storage order', () => {

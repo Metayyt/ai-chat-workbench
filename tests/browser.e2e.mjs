@@ -1,5 +1,5 @@
 /**
- * Real-Chromium MV3 Extension E2E Regression Suite for AI Chat Workbench v0.5.0.
+ * Real-Chromium MV3 Extension E2E Regression Suite for AI Chat Workbench v0.6.0.
  * Drives packaged dist/ai-chat-workbench inside a real Chromium browser process:
  *  1. Minimal Slate/Emerald Side Panel UI & DNR embedded Gemini iframe
  *  2. en-GB "More actions" -> nested "Branch in new chat" native branching in Side Panel + MCP auto-approve + conclusion harvest

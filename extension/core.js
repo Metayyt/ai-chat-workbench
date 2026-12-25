@@ -9,9 +9,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   foldSidebarBranches: true
 })
 
+const ZERO_WIDTH_RE = /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g
+
+export function stripZeroWidth(raw) {
+  return typeof raw === 'string' ? raw.replace(ZERO_WIDTH_RE, '') : ''
+}
+
 export function normalizeSettings(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
-  const prefixRaw = typeof src.branchPrefix === 'string' ? src.branchPrefix.replace(/[\[\]\r\n]/g, '').trim().slice(0, 12) : ''
+  const prefixRaw = typeof src.branchPrefix === 'string'
+    ? stripZeroWidth(src.branchPrefix).replace(/[\[\]\r\n]/g, '').trim().slice(0, 12)
+    : ''
   return {
     openMode: ['embed', 'tab', 'popup'].includes(src.openMode) ? src.openMode : DEFAULT_SETTINGS.openMode,
     backgroundTab: typeof src.backgroundTab === 'boolean' ? src.backgroundTab : DEFAULT_SETTINGS.backgroundTab,
@@ -32,12 +40,12 @@ const GENERIC_PLACEHOLDER_TITLE = /^(Google\s+Gemini|Gemini|Conversation\s+with\
 
 export function isGenericPlaceholderTitle(raw) {
   if (typeof raw !== 'string') return true
-  return GENERIC_PLACEHOLDER_TITLE.test(raw.replace(/\s+/g, ' ').trim())
+  return GENERIC_PLACEHOLDER_TITLE.test(stripZeroWidth(raw).replace(/\s+/g, ' ').trim())
 }
 
 export function cleanParentTitle(raw) {
   if (typeof raw !== 'string') return ''
-  let t = raw
+  let t = stripZeroWidth(raw)
     .replace(/\s*[-–—|·]\s*Google\s+Gemini\s*$/i, '')
     .replace(/\s*[-–—|·]\s*Gemini\s+Notebook\s*$/i, '')
     .replace(/\s*[-–—|·]\s*NotebookLM\s*$/i, '')
@@ -58,9 +66,9 @@ export function cleanParentTitle(raw) {
 }
 
 export function formatBranchChatTitle(node, prefix = '分支') {
-  const tag = (typeof prefix === 'string' && prefix.trim() ? prefix.trim() : '分支').replace(/[\[\]]/g, '').slice(0, 12)
+  const tag = (typeof prefix === 'string' && prefix.trim() ? stripZeroWidth(prefix).trim() : '分支').replace(/[\[\]]/g, '').slice(0, 12)
   const parentShort = cleanParentTitle(node?.parentTitle || node?.notebookTitle || '').slice(0, 12)
-  const topicRaw = (node?.question || node?.title || node?.quote || '')
+  const topicRaw = stripZeroWidth(node?.question || node?.title || node?.quote || '')
     .replace(/\s+/g, ' ')
     .replace(/^\[(?:分支|侧边|侧边分支|Branch)[^\]]*\]\s*/i, '')
     .trim()
@@ -71,7 +79,7 @@ export function formatBranchChatTitle(node, prefix = '分支') {
 
 export function isSidebarBranchTitle(rawTitle) {
   if (typeof rawTitle !== 'string') return false
-  const t = rawTitle.replace(/\s+/g, ' ').trim()
+  const t = stripZeroWidth(rawTitle).replace(/\s+/g, ' ').trim()
   return /^(?:⑂\s*)?(?:\[(?:分支|侧边|侧边分支|Branch)(?:[\]·•:\s\-]|$)|(?:分支|侧边分支|Branch)\s*[·•:])/i.test(t)
 }
 
@@ -95,7 +103,7 @@ const TASK_CONTINUE = new Set(['继续', '繼續', 'continue'])
 
 export function cleanApprovalToken(raw) {
   if (typeof raw !== 'string') return ''
-  return raw
+  return stripZeroWidth(raw)
     .replace(/^tab_stop_/i, '')
     .replace(/[\u2018\u2019`]/g, "'")
     .replace(/\s+/g, ' ')
@@ -187,7 +195,7 @@ export function route(raw) {
   }
 
   if (gem) {
-    const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)(?:\/(?:app\/)?([\w-]+))?\/?$/)
+    const notebook = url.pathname.match(/^(\/u\/\d+)?\/notebook\/([\w-]+)(?:\/(?:(?:app|c|chat)\/)?([\w-]+))?\/?$/)
     if (notebook) {
       const prefix = notebook[1] || ''
       const notebookId = notebook[2]
@@ -220,7 +228,7 @@ export function route(raw) {
       }
     }
 
-    const gemRoute = url.pathname.match(/^(\/u\/\d+)?\/gem\/([\w-]+)(?:\/([\w-]+))?\/?$/)
+    const gemRoute = url.pathname.match(/^(\/u\/\d+)?\/gem\/([\w-]+)(?:\/(?:(?:app|c|chat)\/)?([\w-]+))?\/?$/)
     if (gemRoute) {
       const prefix = gemRoute[1] || ''
       const gemId = gemRoute[2]
@@ -260,7 +268,8 @@ export function sameConversationTarget(urlA, urlB) {
   const b = route(urlB)
   if (!a?.id || !b?.id || a.site !== b.site) return false
   if (a.site === 'Gemini' && !sameGeminiAccount(a.home, b.home)) return false
-  if (a.kind !== b.kind) return false
+  if (a.isWorkspace !== b.isWorkspace) return false
+  if (a.isWorkspace && a.kind !== b.kind) return false
   return a.id === b.id
 }
 
@@ -273,7 +282,7 @@ export function parseDurationMs(raw) {
     return Math.min(MAX_SCHEDULE_DELAY_MS, Math.max(MIN_SCHEDULE_DELAY_MS, Math.round(raw * 60000)))
   }
   if (typeof raw !== 'string') return 0
-  const s = raw.trim().toLowerCase()
+  const s = stripZeroWidth(raw).trim().toLowerCase()
   if (!s) return 0
   const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|毫秒|s|sec|secs|second|seconds|秒|m|min|mins|minute|minutes|分|分钟|分鐘|h|hr|hrs|hour|hours|小时|小時|d|day|days|天)?$/i)
   if (!m) return 0
@@ -292,7 +301,7 @@ export function parseDurationMs(raw) {
 function parseTimestampMs(raw, now = Date.now()) {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > now) return Math.round(raw)
   if (typeof raw !== 'string' || !raw.trim()) return 0
-  const txt = raw.trim()
+  const txt = stripZeroWidth(raw).trim()
   const clock = txt.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
   if (clock) {
     const d = new Date(now)
@@ -323,7 +332,7 @@ function normalizeDirectiveObject(obj, rawSig, now = Date.now()) {
     }
   }
 
-  const prompt = String(obj.prompt ?? obj.task ?? obj.message ?? obj.instruction ?? '').trim().slice(0, 8000)
+  const prompt = stripZeroWidth(String(obj.prompt ?? obj.task ?? obj.message ?? obj.instruction ?? '')).trim().slice(0, 8000)
   if (!prompt || PLACEHOLDER_PROMPTS.has(prompt)) return null
 
   let delayMs = 0
@@ -356,7 +365,7 @@ function normalizeDirectiveObject(obj, rawSig, now = Date.now()) {
 
   const rawMax = Number(obj.repeat ?? obj.maxRuns ?? (intervalMs > 0 ? 5 : 1))
   const maxRuns = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(50, Math.round(rawMax)) : 1
-  const title = String(obj.title || prompt).replace(/\s+/g, ' ').trim().slice(0, 60)
+  const title = stripZeroWidth(String(obj.title || prompt)).replace(/\s+/g, ' ').trim().slice(0, 60)
 
   return {
     action: 'create',
@@ -373,12 +382,12 @@ function normalizeDirectiveObject(obj, rawSig, now = Date.now()) {
 
 export function extractAgentScheduleDirectives(text, now = Date.now()) {
   if (typeof text !== 'string' || !text.trim()) return []
+  const cleanedText = stripZeroWidth(text)
   const out = []
   const seen = new Set()
 
-  // 1. Fenced ```acw-schedule ... ``` or ```json { "acwSchedule": ... } ``` blocks
   const fenceRe = /```(?:acw-schedule|acw_schedule|json)?\s*\r?\n?([\s\S]*?)```/gi
-  for (const m of text.matchAll(fenceRe)) {
+  for (const m of cleanedText.matchAll(fenceRe)) {
     const full = m[0]
     const inner = (m[1] || '').trim()
     const isExplicitFence = /^```(?:acw-schedule|acw_schedule)\b/i.test(full)
@@ -396,9 +405,8 @@ export function extractAgentScheduleDirectives(text, now = Date.now()) {
     } catch {}
   }
 
-  // 2. Rendered Gemini code-block text (where Markdown backticks were stripped by DOM renderer)
   const renderedRe = /(?:acw[-_]schedule(?:\s+(?:copy(?:\s+code)?|复制(?:代码)?))?\s*)?(\{[^{}]{10,2000}\})/gi
-  for (const m of text.matchAll(renderedRe)) {
+  for (const m of cleanedText.matchAll(renderedRe)) {
     const fullMatch = m[0]
     const jsonCandidate = (m[1] || '').trim()
     const hasHeader = /^acw[-_]schedule\b/i.test(fullMatch.trim())
@@ -417,9 +425,8 @@ export function extractAgentScheduleDirectives(text, now = Date.now()) {
     } catch {}
   }
 
-  // 3. Single-line bracketed [ACW_SCHEDULE: delay=3m | prompt=...] tags
   const tagRe = /\[ACW[-_]SCHEDULE\s*:\s*([^\]]+)\]/gi
-  for (const m of text.matchAll(tagRe)) {
+  for (const m of cleanedText.matchAll(tagRe)) {
     const body = (m[1] || '').trim()
     if (!body) continue
     const obj = {}
@@ -447,7 +454,7 @@ export function createScheduleTask(spec = {}, now = Date.now(), id = crypto.rand
   if (!target?.id || target.site !== 'Gemini') {
     throw Error('定时任务必须绑定一个具体的已保存 Gemini 或 Notebook 会话')
   }
-  const prompt = typeof spec.prompt === 'string' ? spec.prompt.trim().slice(0, 8000) : ''
+  const prompt = typeof spec.prompt === 'string' ? stripZeroWidth(spec.prompt).trim().slice(0, 8000) : ''
   if (!prompt) throw Error('请输入到点要发送的定时任务内容')
 
   let nextRunAt = Number(spec.runAt) || 0
@@ -466,7 +473,7 @@ export function createScheduleTask(spec = {}, now = Date.now(), id = crypto.rand
   const maxRuns = intervalMs > 0 ? Math.min(50, Math.max(1, Math.round(rawMax || 5))) : 1
 
   const chatTitle = cleanParentTitle(spec.chatTitle || '') || (target.notebookId ? 'Notebook 会话' : 'Gemini 对话')
-  const title = (typeof spec.title === 'string' && spec.title.trim() ? spec.title.trim() : prompt)
+  const title = stripZeroWidth(typeof spec.title === 'string' && spec.title.trim() ? spec.title.trim() : prompt)
     .replace(/\s+/g, ' ')
     .slice(0, 60)
 
@@ -519,10 +526,13 @@ export function pageUrl(sender) {
 
 export function validateChild(nodes, node, address, site) {
   const next = route(address)
-  const from = route(node.source)
+  const from = route(node?.source)
   if (!next?.id || next.isWorkspace || next.site !== site) throw Error('请提供有效的官方会话链接')
   if (site === 'Gemini' && from?.site === site && !sameGeminiAccount(next.home, from.home))
     throw Error('Google 账号路径已变化，请检查账号')
+  if (from && !from.isWorkspace && from.site === next.site && from.id === next.id)
+    throw Error('该会话已在树中，请选择独立的新会话')
+  if (node?.url && sameConversationTarget(node.url, next.url)) return next.url
   if (nodes.some(n => [n.url, n.source].some(link => {
     const r = route(link)
     return r?.site === next.site && !r.isWorkspace && r.id === next.id
@@ -532,12 +542,12 @@ export function validateChild(nodes, node, address, site) {
 
 export function branch(nodes, capture, id = crypto.randomUUID()) {
   const src = route(capture.source)
-  const quote = capture.quote?.trim()
+  const quote = stripZeroWidth(capture.quote || '').trim()
   if (!src?.id) throw Error('无法识别会话地址')
   if (!quote || quote.length > 12000) throw Error('选段长度异常')
-  const question = typeof capture.question === 'string' ? capture.question.trim().slice(0, 8000) : ''
+  const question = typeof capture.question === 'string' ? stripZeroWidth(capture.question).trim().slice(0, 8000) : ''
   const titleBase = (question || quote).replace(/\s+/g, ' ').slice(0, 40)
-  const parent = nodes.find(n => n.url === src.url)
+  const parent = nodes.find(n => n.url && sameConversationTarget(n.url, src.url))
 
   const capNb = capture.notebookUrl ? route(capture.notebookUrl) : null
   const notebookUrl = src.notebookUrl ||
@@ -563,6 +573,7 @@ export function branch(nodes, capture, id = crypto.randomUUID()) {
     role: capture.role === 'user' ? 'user' : 'answer',
     anchor: capture.anchor || '',
     turnIndex,
+    canNativeFork: capture.canNativeFork !== false,
     question,
     note: '',
     context: '',
